@@ -19,7 +19,7 @@ private func row(_ line: String) throws -> ProcessRow {
 }
 
 @Test func flagsLeftoversButNotAppsOrServices() throws {
-    let orphan = { (line: String) in ProcessScanner.isOrphan(try row(line), user: "thomas") }
+    let orphan = { (line: String) in ProcessScanner.isOrphan(try row(line), user: "thomas", launchdJobs: [71677]) }
     #expect(try orphan("56020 1 02-20:05:35 0.0 3392 ?? thomas S npm exec vite --port 5173 --strictPort"))
     #expect(try orphan("84695 1 14-19:37:57 0.0 224 ?? thomas S /opt/homebrew/opt/git/libexec/git-core/git-daemon --base-path=/tmp"))
     #expect(try orphan("10501 1 01-11:06:52 0.0 49008 ?? thomas S /Users/thomas/Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"))
@@ -29,7 +29,7 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try !orphan("300 1 01:00 0.0 100 ?? root S /usr/sbin/cfprefsd daemon"))
     var daemon = try row("11985 1 03:00 0.0 100 ?? thomas S cloudphotod")
     daemon.executablePath = "/System/Library/PrivateFrameworks/CloudPhotoServices.framework/cloudphotod"
-    #expect(!ProcessScanner.isOrphan(daemon, user: "thomas"))
+    #expect(!ProcessScanner.isOrphan(daemon, user: "thomas", launchdJobs: []))
     #expect(try !orphan("71677 1 18-00:00:00 0.0 100 ?? thomas S /usr/bin/ssh-agent -l"))
 }
 
@@ -57,4 +57,10 @@ private func row(_ line: String) throws -> ProcessRow {
     var chrome = try row("1 1 01:00 0.0 1 ?? thomas S /x/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --headless")
     chrome.workingDirectory = "/"
     #expect(chrome.summary(home: "/Users/t") == "--headless")
+}
+
+@Test func launchdAgentsAreNotOrphans() throws {
+    let postgres = try row("4242 1 02:00:00 0.0 9000 ?? thomas Ss /opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16")
+    #expect(!ProcessScanner.isOrphan(postgres, user: "thomas", launchdJobs: [4242]))
+    #expect(ProcessScanner.isOrphan(postgres, user: "thomas", launchdJobs: []))
 }

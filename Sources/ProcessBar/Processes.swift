@@ -63,12 +63,13 @@ enum ProcessScanner {
     /// what is left behind when a terminal, a test run or an agent session dies without cleaning up.
     static let keptPatterns = [
         "/System/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/", "/CoreServices/", ".appex/",
-        "/usr/bin/ssh-agent", "limactl", "ssh: ", "rex server", "com.1password",
+        "limactl", "ssh: ",
     ]
     static let leftoverAppPatterns = ["ms-playwright", "Chrome for Testing"]
 
-    static func isOrphan(_ row: ProcessRow, user: String) -> Bool {
-        guard row.parentPid == 1, row.user == user, !row.isClaudeSession else { return false }
+    /// `launchdJobs`: PIDs of the user's launchd agents (brew services, ssh-agent…), which have launchd as parent on purpose.
+    static func isOrphan(_ row: ProcessRow, user: String, launchdJobs: Set<Int32>) -> Bool {
+        guard row.parentPid == 1, row.user == user, !row.isClaudeSession, !launchdJobs.contains(row.pid) else { return false }
         let identity = row.executablePath + " " + row.command
         if leftoverAppPatterns.contains(where: identity.contains) { return true }
         if identity.contains(".app/Contents/") { return false }
@@ -76,20 +77,31 @@ enum ProcessScanner {
     }
 
     static func snapshot() throws -> [ProcessRow] {
-        let ps = Process()
-        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-        ps.arguments = ["-axww", "-o", "pid=,ppid=,etime=,%cpu=,rss=,tty=,user=,state=,command="]
-        let pipe = Pipe()
-        ps.standardOutput = pipe
-        try ps.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        ps.waitUntilExit()
-        guard ps.terminationStatus == 0 else { throw ScanError.psFailed(ps.terminationStatus) }
-        return String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { line in
+        let output = try run("/bin/ps", ["-axww", "-o", "pid=,ppid=,etime=,%cpu=,rss=,tty=,user=,state=,command="])
+        return output.split(separator: "\n").compactMap { line in
             guard var row = parse(String(line)) else { return nil }
-            row.executablePath = executablePath(of: row.pid)
+            if row.parentPid == 1 { row.executablePath = executablePath(of: row.pid) }
             return row
         }
+    }
+
+    static func launchdJobPids() throws -> Set<Int32> {
+        Set(try run("/bin/launchctl", ["list"]).split(separator: "\n").compactMap { line in
+            line.split(separator: "\t").first.flatMap { Int32($0) }
+        })
+    }
+
+    private static func run(_ tool: String, _ arguments: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw ScanError.toolFailed(tool, process.terminationStatus) }
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func executablePath(of pid: Int32) -> String {
@@ -123,7 +135,7 @@ enum ProcessScanner {
         return days * 86_400 + clock.reduce(0) { $0 * 60 + $1 }
     }
 
-    enum ScanError: Error { case psFailed(Int32) }
+    enum ScanError: Error { case toolFailed(String, Int32) }
 }
 
 extension Int {
