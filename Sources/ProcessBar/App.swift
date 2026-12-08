@@ -86,10 +86,10 @@ final class ProcessModel: ObservableObject {
     }
 
     /// Logs or a shell of a container, in a new terminal.
-    func openInTerminal(_ arguments: [String], of container: Container, title: String) {
+    func openInTerminal(_ arguments: [String], of container: Container, title: String, keepOpen: Bool = false) {
         guard let docker = Docker.docker else { return }
         Task { [weak self] in
-            let result = await Task.detached { Result { try TerminalWindow.open([docker] + arguments, title: title) } }.value
+            let result = await Task.detached { Result { try TerminalWindow.open([docker] + arguments, title: title, keepOpen: keepOpen) } }.value
             switch result {
             case .success(let app): TerminalWindow.activate(app)
             case .failure(let error): self?.message = "\(container.name): \(error)"
