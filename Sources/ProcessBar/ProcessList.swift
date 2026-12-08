@@ -40,12 +40,10 @@ struct ProcessList: View {
         }
         .frame(width: 300)
         .background(GeometryReader { RoundedWindow(radius: 12, contentHeight: $0.size.height) })
-        .onAppear {
-            model.panelOpen = true
-            model.refresh()
-            model.refreshDocker()
-        }
-        .onDisappear { model.panelClosed() }
+        // The MenuBarExtra keeps this view alive between openings, so onAppear/onDisappear only fire once;
+        // the window becoming and resigning key is what tracks the panel.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in model.panelOpened() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in model.panelClosed() }
     }
 
     @ViewBuilder
