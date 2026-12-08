@@ -31,6 +31,7 @@ struct ProcessList: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
             }
+            updateLine
             footer
         }
         .frame(width: 300)
@@ -40,7 +41,7 @@ struct ProcessList: View {
             model.refresh()
             model.refreshDocker()
         }
-        .onDisappear { model.panelOpen = false }
+        .onDisappear { model.panelClosed() }
     }
 
     @ViewBuilder
@@ -257,6 +258,35 @@ struct ProcessList: View {
         .help("\(label(row.status)) · PID \(row.pid) · \(Int(row.cpuPercent))% CPU · \(row.memoryKB / 1024) MB\n\(row.command)")
     }
 
+    @ViewBuilder
+    private var updateLine: some View {
+        if let update = model.update {
+            HStack(spacing: 6) {
+                switch update {
+                case .available(let commit):
+                    Text("Update available · " + commit.prefix(7))
+                    Spacer()
+                    Button("Update", action: model.installUpdate).controlSize(.small)
+                case .installing:
+                    ProgressView().controlSize(.mini)
+                    Text("Updating, the app restarts when done…")
+                    Spacer()
+                case .failed:
+                    Text("Update failed").foregroundStyle(.red)
+                    Spacer()
+                    Button("Log") { NSWorkspace.shared.open(URL(fileURLWithPath: Updater.log)) }.controlSize(.small)
+                    Button("Retry", action: model.checkForUpdate).controlSize(.small)
+                case .updated(let commit):
+                    Text("Updated to " + commit.prefix(7))
+                    Spacer()
+                }
+            }
+            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+            .padding(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
+            Divider()
+        }
+    }
+
     private var footer: some View {
         HStack {
             Toggle("Launch at login", isOn: $launchAtLogin)
@@ -266,7 +296,7 @@ struct ProcessList: View {
             HStack(spacing: 2) {
                 if Docker.colima != nil { colimaButton }
                 IconButton(symbol: "arrow.clockwise", help: "Refresh", hover: .primary, size: 22, action: model.refresh)
-                IconButton(symbol: "power", help: "Quit", hover: .primary, size: 22) { NSApplication.shared.terminate(nil) }
+                IconButton(symbol: "power", help: "Quit" + (Updater.installed.map { " · version " + $0.commit.prefix(7) } ?? ""), hover: .primary, size: 22) { NSApplication.shared.terminate(nil) }
             }
         }
         .padding(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))

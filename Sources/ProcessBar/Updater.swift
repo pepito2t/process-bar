@@ -26,16 +26,17 @@ enum Updater {
         return latest == built ? nil : latest
     }
 
-    /// The slow part that can fail, done while the running app stays as it is.
+    static let log = NSHomeDirectory() + "/Library/Logs/ProcessBar-update.log"
+
+    /// The slow part that can fail, done while the running app stays as it is; its output goes to `log`.
     static func build(_ source: String) throws {
-        _ = try ProcessScanner.run(git, ["-C", source, "merge", "--ff-only", "--quiet", "origin/main"])
-        _ = try ProcessScanner.run("/usr/bin/swift", ["build", "-c", "release", "--package-path", source])
+        _ = try ProcessScanner.run("/bin/zsh", ["-c",
+            "cd \(quoted(source)) && { git merge --ff-only origin/main && swift build -c release; } > \(quoted(log)) 2>&1"])
     }
 
     /// `install.sh` quits this app and opens the new build, so it runs detached to outlive it.
     static func reinstall(from source: String) throws {
-        let log = NSHomeDirectory() + "/Library/Logs/ProcessBar-update.log"
-        _ = try ProcessScanner.run("/bin/zsh", ["-c", "cd \(quoted(source)) && nohup ./install.sh > \(quoted(log)) 2>&1 &"],
+        _ = try ProcessScanner.run("/bin/zsh", ["-c", "cd \(quoted(source)) && nohup ./install.sh >> \(quoted(log)) 2>&1 &"],
                                    readsOutput: false)
     }
 }

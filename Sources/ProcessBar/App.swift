@@ -33,20 +33,19 @@ final class ProcessModel: ObservableObject {
     private var refreshPending = false
     private var scanning = false
     private var dockerScanning = false
-    /// A built update, installed once the panel is closed so it does not vanish under the pointer.
-    private var builtUpdate: String?
-    private var updating = false
+    @Published private(set) var update: Update?
 
     enum Engine { case running, stopped, switching, missing }
+    enum Update: Equatable { case available(String), installing, failed, updated(String) }
 
     init() {
         launchAtLoginOnFirstRun()
+        noteUpdateInstalled()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()
                 if self?.panelOpen == true { self?.refreshDocker() }
-                self?.reinstallIfClosed()
             }
         }
         checkForUpdate()
@@ -55,33 +54,49 @@ final class ProcessModel: ObservableObject {
         }
     }
 
+    /// Only looks: installing waits for the person to click Update.
     func checkForUpdate() {
-        guard let installed = Updater.installed, !updating, builtUpdate == nil else { return }
-        updating = true
+        guard let installed = Updater.installed, update != .installing else { return }
         Task { [weak self] in
             let result = await Task.detached(priority: .background) {
-                Result { () -> Bool in
-                    guard try Updater.newerCommit(in: installed.source, than: installed.commit) != nil else { return false }
-                    try Updater.build(installed.source)
-                    return true
-                }
+                Result { try Updater.newerCommit(in: installed.source, than: installed.commit) }
             }.value
-            self?.updating = false
+            guard self?.update != .installing else { return }
             switch result {
-            case .success(let built): if built { self?.builtUpdate = installed.source }
-            case .failure(let error): self?.message = "Update failed: \(error)"
+            case .success(let commit?): self?.update = .available(commit)
+            case .success(nil): if self?.update == .failed { self?.update = nil }
+            // Offline at login is common: a check that could not reach GitHub just waits for the next one.
+            case .failure: break
             }
         }
     }
 
-    private func reinstallIfClosed() {
-        guard let source = builtUpdate, !panelOpen else { return }
-        builtUpdate = nil
-        do {
-            try Updater.reinstall(from: source)
-        } catch {
-            message = "Update failed: \(error)"
+    /// Builds while this version keeps running; `install.sh` then quits it and opens the new one.
+    func installUpdate() {
+        guard let installed = Updater.installed, case .available = update else { return }
+        update = .installing
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try Updater.build(installed.source)
+                    try Updater.reinstall(from: installed.source)
+                }
+            }.value
+            if case .failure = result { self?.update = .failed }
         }
+    }
+
+    /// The first launch of a new build says so once, until the panel is next closed.
+    private func noteUpdateInstalled() {
+        guard let commit = Updater.installed?.commit else { return }
+        let key = "lastRunCommit"
+        if let previous = UserDefaults.standard.string(forKey: key), previous != commit { update = .updated(commit) }
+        UserDefaults.standard.set(commit, forKey: key)
+    }
+
+    func panelClosed() {
+        panelOpen = false
+        if case .updated = update { update = nil }
     }
 
     private func clearLater(_ shown: String?) {
