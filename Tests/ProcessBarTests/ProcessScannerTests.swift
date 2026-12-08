@@ -37,6 +37,9 @@ private func row(_ line: String) throws -> ProcessRow {
     var tmux = try row("41977 1 01:00 0.0 100 ?? thomas Ss tmux new-session -d -s a")
     tmux.executablePath = "/opt/homebrew/Cellar/tmux/3.8/bin/tmux"
     #expect(!ProcessScanner.isOrphan(tmux, user: "thomas", launchdJobs: []))
+    var screen = try row("68255 1 01:00 0.0 100 ?? thomas Ss SCREEN -dmS pbs")
+    screen.executablePath = "/usr/bin/screen"
+    #expect(!ProcessScanner.isOrphan(screen, user: "thomas", launchdJobs: []))
 }
 
 @Test func recognisesClaudeSessions() throws {

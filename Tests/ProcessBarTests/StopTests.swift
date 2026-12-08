@@ -115,3 +115,54 @@ func switchesTheTmuxClientToThePaneHoldingTheProcess() throws {
     #expect(try ProcessScanner.run(tmux, ["list-clients", "-F", "#{session_name}:#{window_index}"]) == "a:0\n")
     #expect(throws: TerminalWindow.RevealError.self) { try TerminalWindow.focusTmuxPane(holding: [5], cli: tmux) }
 }
+
+@Test func selectsTheScreenWindowAndFindsItsClient() throws {
+    let screen = "/usr/bin/screen"
+    let folder = "/tmp/pb-screen-\(getpid())"
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    setenv("SCREENDIR", folder, 1)
+    let attached = Process()
+    defer {
+        _ = try? ProcessScanner.run(screen, ["-S", "pbt", "-X", "quit"])
+        attached.terminate()
+        unsetenv("SCREENDIR")
+        try? FileManager.default.removeItem(atPath: folder)
+    }
+    // Apple's own binaries hide their environment, where screen writes the window number.
+    let sleeper = folder + "/sleeper"
+    let compile = Process()
+    compile.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+    compile.arguments = ["-x", "c", "-", "-o", sleeper]
+    let source = Pipe()
+    compile.standardInput = source
+    try compile.run()
+    source.fileHandleForWriting.write(Data("#include <unistd.h>\nint main(void) { for (;;) pause(); }".utf8))
+    try source.fileHandleForWriting.close()
+    compile.waitUntilExit()
+    try #require(compile.terminationStatus == 0)
+
+    _ = try ProcessScanner.run(screen, ["-dmS", "pbt", "/bin/sh", "-c", "echo WIN-ZERO; exec /bin/sleep 600"])
+    attached.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+    attached.arguments = ["-q", "/dev/null", screen, "-r", "pbt"]
+    attached.standardInput = FileHandle.nullDevice
+    attached.standardOutput = FileHandle.nullDevice
+    try attached.run()
+    usleep(500_000)
+    _ = try ProcessScanner.run(screen, ["-S", "pbt", "-X", "screen", "/bin/sh", "-c", "echo WIN-ONE; exec " + sleeper])
+    var pid: Int32?
+    for _ in 0..<50 where pid == nil {
+        usleep(100_000)
+        pid = Int32(try ProcessScanner.run("/usr/bin/pgrep", ["-x", "sleeper"], okStatuses: [0, 1]).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    let chain = ProcessScanner.lineage(of: try #require(pid))
+    _ = try ProcessScanner.run(screen, ["-S", "pbt", "-X", "select", "0"])
+
+    try TerminalWindow.selectScreenWindow(of: chain, cli: screen)
+
+    let shown = folder + "/shown"
+    _ = try ProcessScanner.run(screen, ["-S", "pbt", "-X", "hardcopy", shown])
+    usleep(300_000)
+    #expect(try String(contentsOfFile: shown, encoding: .utf8).contains("WIN-ONE"))
+    let client = try TerminalWindow.screenClient(of: try #require(chain.last), cli: screen)
+    #expect(ProcessScanner.parentPid(of: client) == attached.processIdentifier)
+}
