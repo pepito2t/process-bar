@@ -1,24 +1,139 @@
 import AppKit
 
-/// Brings back the terminal a process runs in.
+/// Brings back the terminal tab a process runs in, whichever terminal hosts it.
 enum TerminalWindow {
     enum App: Sendable { case bundle(String), process(Int32) }
     enum RevealError: Error { case noTerminal }
 
-    /// The exact Rex block when the process ran in Rex (it inherits `REX_BLOCK`), otherwise the app that started it.
-    static func focus(pid: Int32) throws -> App {
-        let environment = ProcessScanner.environment(of: pid)
-        if let block = environment["REX_BLOCK"], let directory = environment["REX_BIN_DIR"] {
-            let server = environment["REX_SERVER"].map { ["-S", $0] } ?? []
-            _ = try ProcessScanner.run(directory + "/rex", server + ["focus", block])
+    /// The terminal is found by walking up the process's parents. Rex, Terminal, iTerm2 and WezTerm
+    /// select the exact tab; any other terminal app (Ghostty, kitty, Warp, an editor…) raises its window
+    /// whose title holds `folder`, which needs the Accessibility permission.
+    static func focus(pid: Int32, folder: String) throws -> App {
+        let chain = ProcessScanner.lineage(of: pid)
+        let hosts = chain.map { (pid: $0, path: ProcessScanner.executablePath(of: $0)) }
+        // A background command has no terminal of its own; the shell or agent that started it does.
+        let device = chain.lazy.compactMap(ProcessScanner.terminalDevice(of:)).first
+        if let server = hosts.first(where: { $0.path.contains("com.superlogical.rex") }) {
+            try focusRexBlock(holding: Set(chain), cli: server.path)
             return .bundle("com.superlogical.rex")
         }
-        var ancestor = pid
-        while let parent = ProcessScanner.parentPid(of: ancestor), parent > 1 {
-            ancestor = parent
-            if ProcessScanner.executablePath(of: ancestor).contains(".app/Contents/MacOS/") { return .process(ancestor) }
+        if let device, hosts.contains(where: { $0.path.contains("/Terminal.app/") }) {
+            try runAppleScript(terminalTab(device))
+            return .bundle("com.apple.Terminal")
+        }
+        if let device, hosts.contains(where: { $0.path.contains("iTerm") }) {
+            try runAppleScript(iTermSession(device))
+            return .bundle("com.googlecode.iterm2")
+        }
+        if let device, let gui = hosts.first(where: { $0.path.hasSuffix("/wezterm-gui") }) {
+            try focusWezTermPane(device, cli: (gui.path as NSString).deletingLastPathComponent + "/wezterm")
+            return .process(gui.pid)
+        }
+        // A regular app, not a helper such as VS Code's `Code Helper.app` that hosts its terminals.
+        guard let app = chain.first(where: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular }) else {
+            throw RevealError.noTerminal
+        }
+        raiseWindow(of: app, titled: folder)
+        return .process(app)
+    }
+
+    private static func raiseWindow(of app: Int32, titled folder: String) {
+        guard !folder.isEmpty else { return }
+        guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else { return }
+        var windows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app), kAXWindowsAttribute as CFString, &windows) == .success,
+              let windows = windows as? [AXUIElement] else { return }
+        for window in windows {
+            var title: CFTypeRef?
+            if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success,
+               let title = title as? String, title.contains(folder) {
+                AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                return
+            }
+        }
+    }
+
+    /// Each Rex terminal block reports the process it started (its `login`), which is one of our ancestors.
+    /// The server's own binary is the `rex` CLI.
+    private static func focusRexBlock(holding chain: Set<Int32>, cli: String) throws {
+        struct Sessions: Decodable { struct Session: Decodable { let sessionId: String }; let sessions: [Session] }
+        struct Blocks: Decodable { struct Block: Decodable { let blockId: String; let flavor: String; let windowId: String? }; let blocks: [Block] }
+        struct Process: Decodable { struct Child: Decodable { let pid: Int32 }; let child: Child? }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        func read<T: Decodable>(_ type: T.Type, _ arguments: [String]) throws -> T {
+            try decoder.decode(type, from: Data(ProcessScanner.run(cli, arguments).utf8))
+        }
+        for session in try read(Sessions.self, ["ls", "--json"]).sessions {
+            for block in try read(Blocks.self, ["block", "ls", "-s", session.sessionId, "--json"]).blocks where block.flavor.contains("terminal") {
+                let process: Process
+                do {
+                    process = try read(Process.self, ["block", "call", "process", "--block", block.blockId])
+                } catch {
+                    continue // a block whose program already ended has no process to report
+                }
+                guard let child = process.child, chain.contains(child.pid) else { continue }
+                // Focusing only moves the server's focus; the app shows another tab until it is asked to go there.
+                if let window = block.windowId {
+                    _ = try ProcessScanner.run(cli, ["do", "session.select", "session_id=" + session.sessionId, "window_id=" + window])
+                }
+                _ = try ProcessScanner.run(cli, ["focus", block.blockId])
+                return
+            }
         }
         throw RevealError.noTerminal
+    }
+
+    private static func focusWezTermPane(_ device: String, cli: String) throws {
+        struct Pane: Decodable { let paneId: Int; let ttyName: String? }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let panes = try decoder.decode([Pane].self, from: Data(ProcessScanner.run(cli, ["cli", "list", "--format", "json"]).utf8))
+        guard let pane = panes.first(where: { $0.ttyName == device }) else { throw RevealError.noTerminal }
+        _ = try ProcessScanner.run(cli, ["cli", "activate-pane", "--pane-id", String(pane.paneId)])
+    }
+
+    static func terminalTab(_ device: String) -> String {
+        """
+        tell application id "com.apple.Terminal"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    if tty of t is "\(device)" then
+                        set selected tab of w to t
+                        set index of w to 1
+                        activate
+                        return
+                    end if
+                end repeat
+            end repeat
+        end tell
+        error "no tab on \(device)"
+        """
+    }
+
+    static func iTermSession(_ device: String) -> String {
+        """
+        tell application id "com.googlecode.iterm2"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    repeat with s in sessions of t
+                        if tty of s is "\(device)" then
+                            select w
+                            select t
+                            select s
+                            activate
+                            return
+                        end if
+                    end repeat
+                end repeat
+            end repeat
+        end tell
+        error "no session on \(device)"
+        """
+    }
+
+    private static func runAppleScript(_ script: String) throws {
+        _ = try ProcessScanner.run("/usr/bin/osascript", ["-e", script])
     }
 
     static let rex = NSHomeDirectory()

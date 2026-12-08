@@ -99,7 +99,7 @@ final class ProcessModel: ObservableObject {
 
     func reveal(_ row: ProcessRow) {
         Task { [weak self] in
-            let result = await Task.detached { Result { try TerminalWindow.focus(pid: row.pid) } }.value
+            let result = await Task.detached { Result { try TerminalWindow.focus(pid: row.pid, folder: (row.workingDirectory as NSString).lastPathComponent) } }.value
             switch result {
             case .success(let app): TerminalWindow.activate(app)
             case .failure: self?.message = "No terminal window for \(row.title)"

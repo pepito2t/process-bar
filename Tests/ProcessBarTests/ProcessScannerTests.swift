@@ -77,15 +77,23 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(ProcessScanner.gitRoot(of: "") == nil)
 }
 
-@Test func parsesAProcessEnvironment() {
-    let argc: [UInt8] = [3, 0, 0, 0]
-    let strings = ["/usr/bin/ssh", "", "", "ssh", "", "host", "REX_BLOCK=block:test", "REX_BIN_DIR=/a b/rex", "EMPTY=", "", "junk=after"]
-    let buffer = argc + strings.flatMap { Array($0.utf8) + [0] }
-    #expect(ProcessScanner.environment(fromProcessArguments: buffer) == [
-        "REX_BLOCK": "block:test", "REX_BIN_DIR": "/a b/rex", "EMPTY": "",
-    ])
-    #expect(ProcessScanner.environment(fromProcessArguments: [1, 0]).isEmpty)
-    #expect(ProcessScanner.parentPid(of: getpid()) == getppid())
+@Test func lineageClimbsToLaunchd() {
+    let chain = ProcessScanner.lineage(of: getpid())
+    #expect(chain.first == getpid())
+    #expect(getppid() <= 1 || chain.dropFirst().first == getppid())
+    #expect(!chain.contains(1) && !chain.contains(0))
+    #expect(ProcessScanner.parentPid(of: 1) == 0)
+}
+
+@Test func terminalScriptCompiles() throws {
+    let compiler = Process()
+    compiler.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent("tab-\(getpid()).scpt")
+    defer { try? FileManager.default.removeItem(at: output) }
+    compiler.arguments = ["-o", output.path, "-e", TerminalWindow.terminalTab("/dev/ttys002")]
+    try compiler.run()
+    compiler.waitUntilExit()
+    #expect(compiler.terminationStatus == 0)
 }
 
 @Test func parsesDockerContainers() throws {

@@ -20,6 +20,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Brings the Terminal or iTerm2 tab running a process to the front.</string>
 </dict>
 </plist>
 EOF
