@@ -181,7 +181,6 @@ enum ProcessScanner {
         ))
     }
 
-    /// Everything a process started, at any depth: `pnpm dev` itself listens on nothing, its `vite` child does.
     /// Each sub-agent moves right under the agent it runs under, so the list reads as a tree.
     static func nestSubagents(_ agents: [ProcessRow], byPid: [Int32: ProcessRow]) -> [ProcessRow] {
         let marked = agents.map { agent -> ProcessRow in
@@ -199,6 +198,7 @@ enum ProcessScanner {
         return branch(under: nil)
     }
 
+    /// Everything a process started, at any depth: `pnpm dev` itself listens on nothing, its `vite` child does.
     static func descendants(of pid: Int32, children: [Int32: [ProcessRow]]) -> [Int32] {
         var found: [Int32] = []
         var pending = children[pid] ?? []
@@ -246,15 +246,17 @@ enum ProcessScanner {
     /// Apps started by launchd get a bare PATH; tools like `colima` call others from Homebrew.
     static let homebrewPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-    static func run(_ tool: String, _ arguments: [String], okStatuses: Set<Int32> = [0]) throws -> String {
+    /// `readsOutput: false` for a tool that leaves daemons behind (`colima start`): they inherit its stdout,
+    /// and reading it to the end would wait for them to exit.
+    static func run(_ tool: String, _ arguments: [String], okStatuses: Set<Int32> = [0], readsOutput: Bool = true) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
         process.environment = ProcessInfo.processInfo.environment.merging(["PATH": homebrewPath]) { _, homebrew in homebrew }
         let pipe = Pipe()
-        process.standardOutput = pipe
+        process.standardOutput = readsOutput ? pipe : FileHandle.nullDevice
         try process.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = readsOutput ? pipe.fileHandleForReading.readDataToEndOfFile() : Data()
         process.waitUntilExit()
         guard okStatuses.contains(process.terminationStatus) else { throw ScanError.toolFailed(tool, process.terminationStatus) }
         return String(decoding: data, as: UTF8.self)

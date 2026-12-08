@@ -91,7 +91,8 @@ struct ProcessList: View {
                     header("Docker", count: model.containers.filter(\.isRunning).count)
                     Spacer()
                     switch model.engine {
-                    case .stopped: Text("Colima stopped").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    case .stopped:
+                        Text(Docker.colima == nil ? "Docker not running" : "Colima stopped").font(.system(size: 10.5)).foregroundStyle(.tertiary)
                     case .switching: ProgressView().controlSize(.mini)
                     case .running, .missing: EmptyView()
                     }

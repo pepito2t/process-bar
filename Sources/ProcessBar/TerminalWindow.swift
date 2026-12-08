@@ -55,7 +55,11 @@ enum TerminalWindow {
 
     /// Each Rex terminal block reports the process it started (its `login`), which is one of our ancestors.
     /// The server's own binary is the `rex` CLI.
-    private static func focusRexBlock(holding chain: Set<Int32>, cli: String) throws {
+    static func focusRexBlock(holding chain: Set<Int32>, cli: String) throws {
+        struct Clients: Decodable {
+            struct Client: Decodable { struct Info: Decodable { let kind: String?; let platform: String? }; let clientId: String; let info: Info? }
+            let clients: [Client]
+        }
         struct Sessions: Decodable { struct Session: Decodable { let sessionId: String }; let sessions: [Session] }
         struct Blocks: Decodable { struct Block: Decodable { let blockId: String; let flavor: String; let windowId: String? }; let blocks: [Block] }
         struct Process: Decodable { struct Child: Decodable { let pid: Int32 }; let child: Child? }
@@ -75,7 +79,11 @@ enum TerminalWindow {
                 guard let child = process.child, chain.contains(child.pid) else { continue }
                 // Focusing only moves the server's focus; the app shows another tab until it is asked to go there.
                 if let window = block.windowId {
-                    _ = try ProcessScanner.run(cli, ["do", "session.select", "session_id=" + session.sessionId, "window_id=" + window])
+                    // `rex do` refuses to guess when a paired iPhone is also connected, so name the Mac app.
+                    let mac = try read(Clients.self, ["client", "ls", "--json"]).clients
+                        .first { $0.info?.kind == "app" && $0.info?.platform == "macos" }
+                    let client = mac.map { ["-C", $0.clientId] } ?? []
+                    _ = try ProcessScanner.run(cli, client + ["do", "session.select", "session_id=" + session.sessionId, "window_id=" + window])
                 }
                 _ = try ProcessScanner.run(cli, ["focus", block.blockId])
                 return

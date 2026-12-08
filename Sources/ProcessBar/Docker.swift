@@ -90,6 +90,6 @@ enum Docker {
 
     static func setColima(running: Bool) throws {
         guard let colima else { throw DockerError.notInstalled }
-        _ = try ProcessScanner.run(colima, [running ? "start" : "stop"])
+        _ = try ProcessScanner.run(colima, [running ? "start" : "stop"], readsOutput: false)
     }
 }
