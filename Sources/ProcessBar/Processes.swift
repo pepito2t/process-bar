@@ -20,6 +20,9 @@ struct ProcessRow: Identifiable, Sendable {
     var launchedBy: String?
     /// The enclosing git repository of `workingDirectory`, if any.
     var gitRoot: String?
+    /// The agent session this one runs under (`claude -p` started by Claude, Codex running Claude…).
+    var parentAgent: Int32?
+    var subagents: [Subagent] = []
 
     var id: Int32 { pid }
     var tree: [Int32] { [pid] + descendants }
@@ -78,7 +81,7 @@ struct ProcessRow: Identifiable, Sendable {
 
     /// Where it runs and who started it.
     func summary(home: String = NSHomeDirectory()) -> String {
-        let origin = launchedBy.map { "started by \($0)" } ?? (isAgentSession && isDetached ? "detached" : "")
+        let origin = parentAgent != nil ? "sub-agent" : launchedBy.map { "started by \($0)" } ?? (isAgentSession && isDetached ? "detached" : "")
         return [project(home: home), origin].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -120,6 +123,8 @@ enum ProcessScanner {
     /// `launchdJobs`: PIDs of the user's launchd agents (brew services, ssh-agent…), which have launchd as parent on purpose.
     static func isOrphan(_ row: ProcessRow, user: String, launchdJobs: Set<Int32>) -> Bool {
         guard row.parentPid == 1, row.user == user, !row.isAgentSession, !launchdJobs.contains(row.pid) else { return false }
+        // Claude Code leaves a `caffeinate -w <session pid> -t 1800` per session on purpose; it ends by itself.
+        if row.name == "caffeinate", row.command.contains(" -w ") || row.command.contains(" -t ") { return false }
         let identity = row.executablePath + " " + row.command
         if leftoverAppPatterns.contains(where: identity.contains) { return true }
         if identity.contains(".app/Contents/") { return false }
@@ -158,6 +163,7 @@ enum ProcessScanner {
             var row = row
             row.workingDirectory = workingDirectory(of: row.pid)
             row.gitRoot = gitRoot(of: row.workingDirectory)
+            if row.name == "claude" { row.subagents = ClaudeSubagents.running(in: row.pid) }
             row.descendants = descendants(of: row.pid, children: children)
             row.ports = Set(row.tree.flatMap { listening[$0] ?? [] }).sorted()
             if let shell = parent(row), shell.isShell, let agent = parent(shell), agent.isAgentSession { row.launchedBy = agent.title }
@@ -165,7 +171,7 @@ enum ProcessScanner {
         }
         let oldestFirst = { (rows: [ProcessRow]) in rows.map(described).sorted { $0.ageSeconds > $1.ageSeconds } }
         return .success(Scan(
-            agents: oldestFirst(rows.filter(\.isAgentSession)),
+            agents: nestSubagents(oldestFirst(rows.filter(\.isAgentSession)), byPid: byPid),
             // A quick `ls`, `grep` or build step would flicker in and out at every scan.
             commands: oldestFirst(rows.filter {
                 $0.ageSeconds >= 10 && isCommand($0, parent: parent($0), grandparent: parent($0).flatMap(parent), user: user)
@@ -176,6 +182,23 @@ enum ProcessScanner {
     }
 
     /// Everything a process started, at any depth: `pnpm dev` itself listens on nothing, its `vite` child does.
+    /// Each sub-agent moves right under the agent it runs under, so the list reads as a tree.
+    static func nestSubagents(_ agents: [ProcessRow], byPid: [Int32: ProcessRow]) -> [ProcessRow] {
+        let marked = agents.map { agent -> ProcessRow in
+            var agent = agent
+            var pid = agent.parentPid
+            while pid > 1, let ancestor = byPid[pid] {
+                if ancestor.isAgentSession { agent.parentAgent = pid; break }
+                pid = ancestor.parentPid
+            }
+            return agent
+        }
+        func branch(under parent: Int32?) -> [ProcessRow] {
+            marked.filter { $0.parentAgent == parent }.flatMap { [$0] + branch(under: $0.pid) }
+        }
+        return branch(under: nil)
+    }
+
     static func descendants(of pid: Int32, children: [Int32: [ProcessRow]]) -> [Int32] {
         var found: [Int32] = []
         var pending = children[pid] ?? []

@@ -32,6 +32,8 @@ private func row(_ line: String) throws -> ProcessRow {
     daemon.executablePath = "/System/Library/PrivateFrameworks/CloudPhotoServices.framework/cloudphotod"
     #expect(!ProcessScanner.isOrphan(daemon, user: "thomas", launchdJobs: []))
     #expect(try !orphan("71677 1 18-00:00:00 0.0 100 ?? thomas S /usr/bin/ssh-agent -l"))
+    #expect(try !orphan("19447 1 29:37 0.0 100 ?? thomas S caffeinate -is -w 56205 -t 1800"))
+    #expect(try orphan("19448 1 29:37 0.0 100 ?? thomas S caffeinate -i"))
 }
 
 @Test func recognisesClaudeSessions() throws {
@@ -144,6 +146,45 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try !command("48841 45813 01:00 0.0 1 ttys001 thomas S+ claude --continue", terminal, login))
     #expect(try !command("48932 94161 01:00 0.0 1 ttys001 thomas S+ npm exec chrome-devtools-mcp", claude, terminal))
     #expect(try !command("21862 21861 01:00 0.0 1 ttys002 thomas S+ bash", terminal, login))
+}
+
+@Test func subagentsSitUnderTheirAgent() throws {
+    let terminal = try row("10 9 05:00:00 0.0 1 ttys001 t Ss -zsh")
+    let main = try row("11 10 04:00:00 0.0 1 ttys001 t S+ claude")
+    let shell = try row("12 11 01:00 0.0 1 ?? t S /bin/zsh -c claude -p review")
+    let sub = try row("13 12 01:00 0.0 1 ?? t S claude -p review")
+    let other = try row("20 19 03:00:00 0.0 1 ttys002 t S+ codex")
+    let byPid = Dictionary(uniqueKeysWithValues: [terminal, main, shell, sub, other].map { ($0.pid, $0) })
+    let nested = ProcessScanner.nestSubagents([main, other, sub], byPid: byPid)
+    #expect(nested.map(\.pid) == [11, 13, 20])
+    #expect(nested.map(\.parentAgent) == [nil, 11, nil])
+    #expect(nested[1].summary(home: "/Users/t") == "sub-agent")
+}
+
+@Test func readsRunningClaudeSubagents() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("claude-home-\(getpid())")
+    defer { try? FileManager.default.removeItem(at: home) }
+    let folder = home.appendingPathComponent("projects/-Users-t-orbit/s-1/subagents")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: home.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+    try Data(#"{"pid":42,"sessionId":"s-1","cwd":"/Users/t/orbit"}"#.utf8).write(to: home.appendingPathComponent("sessions/42.json"))
+    let agents = [
+        ("a1", #"{"description":"Forges unifiées","model":"opus","spawnDepth":1}"#),
+        ("a2", #"{"description":"API docs","model":"sonnet","spawnDepth":2}"#),
+        ("a3", #"{"description":"Done already","spawnDepth":1,"finished":true}"#),
+        ("a4", #"{"description":"Killed long ago","spawnDepth":1}"#),
+    ]
+    for (id, meta) in agents {
+        try Data(meta.utf8).write(to: folder.appendingPathComponent("agent-\(id).meta.json"))
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("agent-\(id).jsonl"))
+    }
+    let now = Date()
+    try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3_600)],
+                                          ofItemAtPath: folder.appendingPathComponent("agent-a4.jsonl").path)
+    let running = ClaudeSubagents.running(in: 42, claudeHome: home, now: now)
+    #expect(running.map(\.description) == ["Forges unifiées", "API docs"])
+    #expect(running.map(\.model) == ["opus", "sonnet"])
+    #expect(ClaudeSubagents.running(in: 7, claudeHome: home, now: now).isEmpty)
 }
 
 @Test func durationsReadLikeTheDesign() {
