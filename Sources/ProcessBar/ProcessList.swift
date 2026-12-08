@@ -20,9 +20,13 @@ struct ProcessList: View {
             section("Orphans", rows: model.orphans, alert: true) { row in
                 line(row) { model.stop(row) }
             }
-            if model.agents.isEmpty && model.commands.isEmpty && model.orphans.isEmpty {
-                Text("Nothing running").font(.system(size: 10.5)).foregroundStyle(.tertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            if firstSection == nil {
+                HStack {
+                    Text("Nothing running").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    Spacer()
+                    versionLabel
+                }
+                .padding(12)
                 Divider()
             }
             dockerSection
@@ -53,6 +57,7 @@ struct ProcessList: View {
             HStack(spacing: 6) {
                 header(title, count: rows.count, alert: alert)
                 Spacer()
+                if title == firstSection { versionLabel }
                 if alert {
                     Button("Stop all") { rows.forEach { model.stop($0) } }
                         .buttonStyle(.borderless).font(.system(size: 10.5)).foregroundStyle(.secondary)
@@ -64,6 +69,19 @@ struct ProcessList: View {
                 row(item)
             }
             Divider()
+        }
+    }
+
+    /// The version sits in the top header, whichever section comes first.
+    private var firstSection: String? {
+        !model.agents.isEmpty ? "Agents" : !model.commands.isEmpty ? "Commands" : !model.orphans.isEmpty ? "Orphans" : nil
+    }
+
+    @ViewBuilder
+    private var versionLabel: some View {
+        if let commit = Updater.installed?.commit {
+            Text(commit.prefix(7)).font(.system(size: 9.5, design: .monospaced)).foregroundStyle(.tertiary)
+                .help("ProcessBar version")
         }
     }
 
@@ -296,7 +314,7 @@ struct ProcessList: View {
             HStack(spacing: 2) {
                 if Docker.colima != nil { colimaButton }
                 IconButton(symbol: "arrow.clockwise", help: "Refresh", hover: .primary, size: 22, action: model.refresh)
-                IconButton(symbol: "power", help: "Quit" + (Updater.installed.map { " · version " + $0.commit.prefix(7) } ?? ""), hover: .primary, size: 22) { NSApplication.shared.terminate(nil) }
+                IconButton(symbol: "power", help: "Quit", hover: .primary, size: 22) { NSApplication.shared.terminate(nil) }
             }
         }
         .padding(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
