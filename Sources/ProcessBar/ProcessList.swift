@@ -11,6 +11,8 @@ struct ProcessList: View {
         VStack(spacing: 0) {
             section("Agents", rows: model.agents) { row in
                 line(row, showsStatus: true) { confirmStop(row) }
+                    .padding(.leading, row.parentAgent == nil ? 0 : 16)
+                ForEach(row.subagents) { subagentLine($0, of: row) }
             }
             section("Commands", rows: model.commands) { row in
                 line(row) { confirmStop(row) }
@@ -192,6 +194,23 @@ struct ProcessList: View {
                     .help("Open http://localhost:\(port)")
             }
         }
+    }
+
+    /// Sub-agents live inside their session's process: nothing to stop on their own, a click goes to the session.
+    private func subagentLine(_ subagent: Subagent, of session: ProcessRow) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.turn.down.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+            Text(subagent.description).font(.system(size: 11.5)).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            if let name = subagent.model {
+                Text(name).font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, 28 + CGFloat(max(0, (subagent.spawnDepth ?? 1) - 1)) * 14)
+        .padding(.trailing, 12).padding(.bottom, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { model.reveal(session) }
+        .help("Sub-agent of \(session.title)")
     }
 
     private func line(_ row: ProcessRow, showsStatus: Bool = false, stop: @escaping () -> Void) -> some View {
