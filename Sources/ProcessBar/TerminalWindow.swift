@@ -5,7 +5,7 @@ enum TerminalWindow {
     enum App: Sendable { case bundle(String), process(Int32) }
     enum RevealError: Error { case noTerminal }
 
-    /// The terminal is found by walking up the process's parents. tmux, Rex, Terminal, iTerm2 and WezTerm
+    /// The terminal is found by walking up the process's parents. tmux, screen, Rex, Terminal, iTerm2 and WezTerm
     /// select the exact tab; any other terminal app (Ghostty, kitty, Warp, an editor…) raises its window
     /// whose title holds `folder`, which needs the Accessibility permission.
     static func focus(pid: Int32, folder: String) throws -> App {
@@ -16,6 +16,11 @@ enum TerminalWindow {
         // Inside tmux the chain ends at the tmux server, a daemon; the client attached to it runs in the terminal.
         if let server = hosts.last, (server.path as NSString).lastPathComponent == "tmux" {
             return try focus(pid: focusTmuxPane(holding: Set(chain), cli: server.path), folder: folder)
+        }
+        // Started with `screen`, the server keeps the terminal's client as parent; reattached with `-r`, it sits under launchd.
+        if let server = hosts.first(where: { ($0.path as NSString).lastPathComponent == "screen" }) {
+            try selectScreenWindow(of: chain, cli: server.path)
+            if server.pid == chain.last { return try focus(pid: screenClient(of: server.pid, cli: server.path), folder: folder) }
         }
         if let server = hosts.first(where: { $0.path.contains("com.superlogical.rex") }) {
             try focusRexBlock(holding: Set(chain), cli: server.path)
@@ -111,6 +116,31 @@ enum TerminalWindow {
         }
         _ = try ProcessScanner.run(cli, ["switch-client", "-c", client[2], "-t", pane[2]])
         return pid
+    }
+
+    /// screen hands every process of a window its session (`STY`) and number (`WINDOW`); macOS hides
+    /// that from Apple's own binaries, so a window running only those stays where it is.
+    static func selectScreenWindow(of chain: [Int32], cli: String) throws {
+        let lines = try ProcessScanner.run("/bin/ps", ["-ww", "-E", "-o", "command=", "-p", chain.map(String.init).joined(separator: ",")],
+                                           okStatuses: [0, 1])
+        for line in lines.split(separator: "\n") {
+            let words = line.split(separator: " ")
+            guard let session = words.last(where: { $0.hasPrefix("STY=") })?.dropFirst(4),
+                  let window = words.last(where: { $0.hasPrefix("WINDOW=") })?.dropFirst(7) else { continue }
+            _ = try ProcessScanner.run(cli, ["-S", String(session), "-X", "select", String(window)])
+            return
+        }
+    }
+
+    /// The client is the other screen process on the terminal the server writes to.
+    static func screenClient(of server: Int32, cli: String) throws -> Int32 {
+        let terminals = try ProcessScanner.run("/usr/sbin/lsof", ["-p", String(server), "-Fn"], okStatuses: [0, 1])
+            .split(separator: "\n").filter { $0.hasPrefix("n/dev/ttys") }.map { String($0.dropFirst()) }
+        for terminal in terminals {
+            let holders = try ProcessScanner.run("/usr/sbin/lsof", ["-t", terminal], okStatuses: [0, 1]).split(separator: "\n").compactMap { Int32($0) }
+            if let client = holders.first(where: { $0 != server && ProcessScanner.executablePath(of: $0) == cli }) { return client }
+        }
+        throw RevealError.noTerminal
     }
 
     private static func focusWezTermPane(_ device: String, cli: String) throws {
