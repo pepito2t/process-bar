@@ -254,46 +254,30 @@ enum ProcessScanner {
         return nil
     }
 
+    /// `sysctl` rather than `proc_pidinfo`, which refuses root's processes such as the `login` under every terminal tab.
+    private static func kernelInfo(of pid: Int32) -> kinfo_proc? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        return info
+    }
+
     static func parentPid(of pid: Int32) -> Int32? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return Int32(info.pbi_ppid)
+        kernelInfo(of: pid).map { $0.kp_eproc.e_ppid }
     }
 
-    /// The environment a process started with. macOS hides it for Apple's own binaries, not for `claude` or `ssh`.
-    static func environment(of pid: Int32) -> [String: String] {
-        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [:] }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return [:] }
-        return environment(fromProcessArguments: Array(buffer.prefix(size)))
+    /// `/dev/ttys002`, or nil for a process without a terminal.
+    static func terminalDevice(of pid: Int32) -> String? {
+        guard let device = kernelInfo(of: pid)?.kp_eproc.e_tdev, device != -1, let name = devname(device, S_IFCHR) else { return nil }
+        return "/dev/" + String(cString: name)
     }
 
-    /// `KERN_PROCARGS2` layout: argc, the executable path, padding, then argc arguments and the
-    /// `KEY=value` entries, each ending with a NUL. Arguments can be empty, so they are counted, not skipped.
-    static func environment(fromProcessArguments buffer: [UInt8]) -> [String: String] {
-        let size = buffer.count
-        guard size > 4 else { return [:] }
-        var argumentsLeft = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
-        var index = 4
-        while index < size, buffer[index] != 0 { index += 1 }
-        while index < size, buffer[index] == 0 { index += 1 }
-        var environment: [String: String] = [:]
-        var start = index
-        for end in index..<size where buffer[end] == 0 {
-            let entry = String(decoding: buffer[start..<end], as: UTF8.self)
-            start = end + 1
-            if argumentsLeft > 0 {
-                argumentsLeft -= 1
-            } else if let equals = entry.firstIndex(of: "=") {
-                environment[String(entry[..<equals])] = String(entry[entry.index(after: equals)...])
-            } else {
-                break
-            }
-        }
-        return environment
+    /// The process, its parent, and so on up to launchd.
+    static func lineage(of pid: Int32) -> [Int32] {
+        var chain = [pid]
+        while let parent = parentPid(of: chain[chain.count - 1]), parent > 1, !chain.contains(parent) { chain.append(parent) }
+        return chain
     }
 
     static func workingDirectory(of pid: Int32) -> String {
