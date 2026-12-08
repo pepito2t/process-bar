@@ -48,3 +48,34 @@ import Testing
     #expect(pgrep.terminationStatus == 0, "the relaunched command is not running")
     #expect(FileManager.default.fileExists(atPath: log))
 }
+
+/// A stand-in `rex` that answers like the real one and logs every call, to follow the whole Rex lookup.
+@Test func focusesTheRexBlockHoldingTheProcess() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fake-rex-\(getpid())")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let calls = folder.appendingPathComponent("calls.log")
+    let cli = folder.appendingPathComponent("rex")
+    try """
+    #!/bin/sh
+    echo "$*" >> '\(calls.path)'
+    case "$*" in
+      "ls --json") echo '{"sessions":[{"session_id":"session:a"},{"session_id":"session:b"}]}' ;;
+      "block ls -s session:a --json") echo '{"blocks":[{"block_id":"block:1","flavor":"com.superlogical.terminal.shell","window_id":"window:1"}]}' ;;
+      "block ls -s session:b --json") echo '{"blocks":[{"block_id":"block:2","flavor":"com.superlogical.terminal.shell","window_id":"window:2"},{"block_id":"block:3","flavor":"com.superlogical.browser"}]}' ;;
+      "block call process --block block:1") echo '{"child":{"pid":111}}' ;;
+      "block call process --block block:2") echo '{"child":{"pid":222}}' ;;
+      "client ls --json") echo '{"clients":[{"client_id":"client:phone","info":{"kind":"app","platform":"ios"}},{"client_id":"client:mac","info":{"kind":"app","platform":"macos"}}]}' ;;
+      *) ;;
+    esac
+    """.write(to: cli, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+    try TerminalWindow.focusRexBlock(holding: [999, 222, 1], cli: cli.path)
+
+    let log = try String(contentsOf: calls, encoding: .utf8)
+    #expect(log.contains("-C client:mac do session.select session_id=session:b window_id=window:2"))
+    #expect(log.hasSuffix("focus block:2\n"))
+    #expect(!log.contains("block:3"))
+    #expect(throws: TerminalWindow.RevealError.self) { try TerminalWindow.focusRexBlock(holding: [5], cli: cli.path) }
+}

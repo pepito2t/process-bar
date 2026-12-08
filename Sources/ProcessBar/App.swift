@@ -20,7 +20,10 @@ final class ProcessModel: ObservableObject {
     @Published private(set) var agents: [ProcessRow] = []
     @Published private(set) var commands: [ProcessRow] = []
     @Published private(set) var orphans: [ProcessRow] = []
-    @Published var message: String?
+    /// An action's error, shown until it is stale: otherwise one failed click would stay red forever.
+    @Published var message: String? {
+        didSet { clearLater(message) }
+    }
     @Published private(set) var scanError: String?
     @Published private(set) var containers: [Container] = []
     @Published private(set) var engine: Engine = Docker.docker == nil ? .missing : .stopped
@@ -44,6 +47,14 @@ final class ProcessModel: ObservableObject {
         }
     }
 
+    private func clearLater(_ shown: String?) {
+        guard let shown else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8)) // only fails when cancelled, and nothing cancels it
+            if self?.message == shown { self?.message = nil }
+        }
+    }
+
     func refreshDocker() {
         guard !dockerScanning, engine != .switching, engine != .missing else { return }
         dockerScanning = true
@@ -60,9 +71,12 @@ final class ProcessModel: ObservableObject {
         case .success(let found):
             containers = found.filter(\.isRunning) + found.filter { !$0.isRunning }
             engine = .running
-        case .failure:
+        case .failure(let error) where error is ProcessScanner.ScanError:
+            // `docker ps` fails when the engine is down; that is how a stopped colima shows.
             containers = []
             engine = .stopped
+        case .failure(let error):
+            message = "Docker: \(error)"
         }
     }
 
