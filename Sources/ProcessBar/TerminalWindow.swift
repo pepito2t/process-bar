@@ -18,9 +18,12 @@ enum TerminalWindow {
             return try focus(pid: focusTmuxPane(holding: Set(chain), cli: server.path), folder: folder)
         }
         // Started with `screen`, the server keeps the terminal's client as parent; reattached with `-r`, it sits under launchd.
-        if let server = hosts.first(where: { ($0.path as NSString).lastPathComponent == "screen" }) {
+        // Either way the tab is found from the client, whose tty is the tab's, not the window's.
+        if let index = hosts.firstIndex(where: { ($0.path as NSString).lastPathComponent == "screen" }) {
+            let server = hosts[index]
             try selectScreenWindow(of: chain, cli: server.path)
-            if server.pid == chain.last { return try focus(pid: screenClient(of: server.pid, cli: server.path), folder: folder) }
+            let client = try index + 1 < chain.count ? chain[index + 1] : screenClient(of: server.pid, cli: server.path)
+            return try focus(pid: client, folder: folder)
         }
         if let server = hosts.first(where: { $0.path.contains("com.superlogical.rex") }) {
             try focusRexBlock(holding: Set(chain), cli: server.path)

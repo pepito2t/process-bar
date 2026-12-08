@@ -232,3 +232,10 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(!ProcessScanner.isOrphan(postgres, user: "thomas", launchdJobs: [4242]))
     #expect(ProcessScanner.isOrphan(postgres, user: "thomas", launchdJobs: []))
 }
+
+@Test func relaunchesOnlyCommandsAShellReadsTheSame() throws {
+    #expect(try row("1 1 01:00 0.0 1 ?? t S node server.js --port 3000").relaunchesAsIs)
+    #expect(try !row("1 1 01:00 0.0 1 ?? t S sh -c vite build && node server").relaunchesAsIs)
+    #expect(try !row("1 1 01:00 0.0 1 ?? t S node a.js --name a;rm x").relaunchesAsIs)
+    #expect(try !row("1 1 01:00 0.0 1 ?? t S vitest -t $(whoami)").relaunchesAsIs)
+}

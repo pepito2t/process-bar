@@ -309,7 +309,7 @@ struct ProcessList: View {
 
     /// A restarted command runs under launchd, so anything not already orphaned would turn into an orphan.
     private func canRestart(_ row: ProcessRow) -> Bool {
-        row.parentPid == 1 && !row.isAgentSession
+        row.parentPid == 1 && !row.isAgentSession && row.relaunchesAsIs
     }
 
     private func color(_ status: ProcessRow.Status) -> Color {
