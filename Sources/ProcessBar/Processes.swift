@@ -72,6 +72,9 @@ struct ProcessRow: Identifiable, Sendable {
 
     private var firstWord: String { command.split(separator: " ").first.map(String.init) ?? command }
 
+    /// `ps` drops the quoting, so a shell replaying the command would run `a && b` or `$(…)` in its arguments.
+    var relaunchesAsIs: Bool { !command.contains(where: ";&|$`<>()'\"\\*?[]{}".contains) }
+
     var isAgentSession: Bool { Self.agentLabels[name] != nil }
     var isDetached: Bool { tty == "??" || parentPid == 1 }
 
