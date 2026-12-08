@@ -1,6 +1,6 @@
 import Foundation
 
-struct ProcessRow: Identifiable, Hashable, Sendable {
+struct ProcessRow: Identifiable, Sendable {
     let pid: Int32
     let parentPid: Int32
     let ageSeconds: Int
@@ -14,21 +14,56 @@ struct ProcessRow: Identifiable, Hashable, Sendable {
     /// Real executable path (`proc_pidpath`); daemons often show a bare name in `command`.
     var executablePath = ""
     var workingDirectory = ""
+    var ports: [Int] = []
+    var descendants: [Int32] = []
+    var launchedByClaude = false
 
     var id: Int32 { pid }
+    var tree: [Int32] { [pid] + descendants }
 
+    /// The program that matters: `vite` for `node …/vite.js`, `pnpm dev` for `node …/pnpm dev`.
     var name: String {
         if let app = command.range(of: ".app/Contents/MacOS/") {
             return String(command[app.upperBound...]).components(separatedBy: " -").first ?? command
         }
-        let executable = command.split(separator: " ").first.map(String.init) ?? command
-        return (executable as NSString).lastPathComponent
+        var words = command.split(separator: " ").map(String.init)[...]
+        while let word = words.first, word.hasPrefix("-") || word.contains("=") || Self.interpreters.contains(Self.program(word)) {
+            words.removeFirst()
+        }
+        guard let first = words.popFirst() else { return Self.program(firstWord) }
+        let program = Self.program(first)
+        guard Self.packageManagers.contains(program) else { return program }
+        let task = words.filter { !$0.hasPrefix("-") }.prefix(2)
+        let shown = ["run", "exec", "x", "dlx"].contains(task.first ?? "") ? task : task.prefix(1)
+        return ([program] + shown).joined(separator: " ")
     }
+
+    var title: String {
+        isClaudeSession ? "Claude" : name
+    }
+
+    static let interpreters: Set = ["node", "python", "python3", "ruby", "deno", "env"]
+    static let packageManagers: Set = ["npm", "pnpm", "yarn", "npx", "bun", "bunx", "uv"]
+
+    private static func program(_ path: String) -> String {
+        let file = (path as NSString).lastPathComponent
+        let scriptExtensions: Set = ["js", "mjs", "cjs", "ts", "py", "rb"]
+        return scriptExtensions.contains((file as NSString).pathExtension) ? (file as NSString).deletingPathExtension : file
+    }
+
+    private var firstWord: String { command.split(separator: " ").first.map(String.init) ?? command }
 
     var isClaudeSession: Bool { name == "claude" }
     var isDetached: Bool { tty == "??" || parentPid == 1 }
 
-    /// What it is: the project folder it runs in and, for anything but a Claude session, its arguments.
+    var isShell: Bool {
+        ["zsh", "bash", "fish", "sh"].contains(String((firstWord as NSString).lastPathComponent.drop { $0 == "-" }))
+    }
+    var isClaudeShell: Bool { isShell && command.contains("/.claude/shell-snapshots/") }
+    /// A shell a person types into, or Claude's Bash tool; not the `sh -c` a script spawns.
+    var isUserShell: Bool { isShell && (isClaudeShell || !command.split(separator: " ").contains("-c")) }
+
+    /// Where it runs and who started it.
     func summary(home: String = NSHomeDirectory()) -> String {
         var folder = workingDirectory
         for prefix in [home + "/Developer/", home + "/"] where folder.hasPrefix(prefix) {
@@ -37,17 +72,10 @@ struct ProcessRow: Identifiable, Hashable, Sendable {
         }
         if folder == home { folder = "~" }
         if folder == "/" { folder = "" }
-        let parts = isClaudeSession
-            ? [folder, isDetached ? "détachée" : "terminal \(tty)"]
-            : [String(arguments.prefix(40)), folder]
-        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    var arguments: String {
-        if let app = command.range(of: ".app/Contents/MacOS/") {
-            return String(command[app.upperBound...]).dropFirst(name.count).trimmingCharacters(in: .whitespaces)
-        }
-        return command.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+        let origin = isClaudeSession
+            ? (isDetached ? "détachée" : "terminal \(tty)")
+            : launchedByClaude ? "lancé par Claude" : tty == "??" ? "" : "terminal \(tty)"
+        return [folder, origin].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var status: Status {
@@ -76,6 +104,42 @@ enum ProcessScanner {
         return !keptPatterns.contains(where: identity.contains)
     }
 
+    /// What a person or Claude started from a shell: a dev server, an `ssh`, an editor…
+    static func isCommand(_ row: ProcessRow, parent: ProcessRow?, user: String) -> Bool {
+        guard row.user == user, !row.isShell, !row.isClaudeSession, let parent else { return false }
+        return parent.isUserShell
+    }
+
+    /// Everything a process started, at any depth: `pnpm dev` itself listens on nothing, its `vite` child does.
+    static func descendants(of pid: Int32, children: [Int32: [ProcessRow]]) -> [Int32] {
+        var found: [Int32] = []
+        var pending = children[pid] ?? []
+        while let child = pending.popLast() {
+            found.append(child.pid)
+            pending += children[child.pid] ?? []
+        }
+        return found
+    }
+
+    /// `lsof` exits with 1 when nothing listens.
+    static func listeningPorts(user: String) throws -> [Int32: Set<Int>] {
+        parsePorts(try run("/usr/sbin/lsof", ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-u", user, "-Fpn"], okStatuses: [0, 1]))
+    }
+
+    /// `lsof -F pn` output: a `p<pid>` line, then one `n<address>:<port>` line per socket.
+    static func parsePorts(_ output: String) -> [Int32: Set<Int>] {
+        var ports: [Int32: Set<Int>] = [:]
+        var pid: Int32?
+        for line in output.split(separator: "\n") {
+            if line.hasPrefix("p") {
+                pid = Int32(line.dropFirst())
+            } else if line.hasPrefix("n"), let pid, let port = line.split(separator: ":").last.flatMap({ Int($0) }) {
+                ports[pid, default: []].insert(port)
+            }
+        }
+        return ports
+    }
+
     static func snapshot() throws -> [ProcessRow] {
         let output = try run("/bin/ps", ["-axww", "-o", "pid=,ppid=,etime=,%cpu=,rss=,tty=,user=,state=,command="])
         return output.split(separator: "\n").compactMap { line in
@@ -91,7 +155,7 @@ enum ProcessScanner {
         })
     }
 
-    private static func run(_ tool: String, _ arguments: [String]) throws -> String {
+    private static func run(_ tool: String, _ arguments: [String], okStatuses: Set<Int32> = [0]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
@@ -100,14 +164,14 @@ enum ProcessScanner {
         try process.run()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw ScanError.toolFailed(tool, process.terminationStatus) }
+        guard okStatuses.contains(process.terminationStatus) else { throw ScanError.toolFailed(tool, process.terminationStatus) }
         return String(decoding: data, as: UTF8.self)
     }
 
     static func executablePath(of pid: Int32) -> String {
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
-        return String(cString: buffer)
+        return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
     static func workingDirectory(of pid: Int32) -> String {

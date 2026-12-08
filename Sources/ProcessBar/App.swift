@@ -23,12 +23,15 @@ struct ProcessBarApp: App {
 @MainActor
 final class ProcessModel: ObservableObject {
     @Published private(set) var sessions: [ProcessRow] = []
+    @Published private(set) var commands: [ProcessRow] = []
     @Published private(set) var orphans: [ProcessRow] = []
     @Published var message: String?
+    @Published private(set) var scanError: String?
     private var timer: Timer?
     private var refreshPending = false
 
     init() {
+        launchAtLogin()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -36,26 +39,54 @@ final class ProcessModel: ObservableObject {
     }
 
     func refresh() {
+        let rows: [ProcessRow]
+        let launchdJobs: Set<Int32>
         do {
-            let rows = try ProcessScanner.snapshot()
-            let launchdJobs = try ProcessScanner.launchdJobPids()
-            let located = { (row: ProcessRow) -> ProcessRow in
-                var row = row
-                row.workingDirectory = ProcessScanner.workingDirectory(of: row.pid)
-                return row
-            }
-            sessions = rows.filter(\.isClaudeSession).map(located).sorted { $0.ageSeconds > $1.ageSeconds }
-            orphans = rows.filter { ProcessScanner.isOrphan($0, user: NSUserName(), launchdJobs: launchdJobs) }.map(located)
-                .sorted { $0.ageSeconds > $1.ageSeconds }
+            rows = try ProcessScanner.snapshot()
+            launchdJobs = try ProcessScanner.launchdJobPids()
+            scanError = nil
         } catch {
-            message = "Lecture des processus impossible : \(error)"
+            scanError = "Lecture des processus impossible : \(error)"
+            return
+        }
+        // Ports only decorate the rows: without them the list is still right.
+        let listening: [Int32: Set<Int>]
+        do {
+            listening = try ProcessScanner.listeningPorts(user: NSUserName())
+        } catch {
+            listening = [:]
+            scanError = "Ports illisibles : \(error)"
+        }
+        let byPid = Dictionary(rows.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        let children = Dictionary(grouping: rows, by: \.parentPid)
+        let described = { (row: ProcessRow) -> ProcessRow in
+            var row = row
+            row.workingDirectory = ProcessScanner.workingDirectory(of: row.pid)
+            row.descendants = ProcessScanner.descendants(of: row.pid, children: children)
+            row.ports = Set(([row.pid] + row.descendants).flatMap { listening[$0] ?? [] }).sorted()
+            row.launchedByClaude = byPid[row.parentPid]?.isClaudeShell ?? false
+            return row
+        }
+        let oldestFirst = { (rows: [ProcessRow]) in rows.map(described).sorted { $0.ageSeconds > $1.ageSeconds } }
+        sessions = oldestFirst(rows.filter(\.isClaudeSession))
+        commands = oldestFirst(rows.filter { ProcessScanner.isCommand($0, parent: byPid[$0.parentPid], user: NSUserName()) })
+        orphans = oldestFirst(rows.filter { ProcessScanner.isOrphan($0, user: NSUserName(), launchdJobs: launchdJobs) })
+    }
+
+    /// Only when never registered: a person who turned it off in System Settings keeps that choice.
+    private func launchAtLogin() {
+        guard SMAppService.mainApp.status == .notRegistered else { return }
+        do {
+            try SMAppService.mainApp.register()
+        } catch {
+            message = "Démarrage automatique : \(error.localizedDescription)"
         }
     }
 
     func stop(_ row: ProcessRow) {
         guard send(SIGTERM, to: row) else { return }
         DispatchQueue.global().async { [weak self] in
-            Self.killIfStillRunning(row.pid)
+            Self.killIfStillRunning(row.tree)
             DispatchQueue.main.async { self?.refreshSoon() }
         }
     }
@@ -64,20 +95,13 @@ final class ProcessModel: ObservableObject {
     func resume(_ row: ProcessRow) { send(SIGCONT, to: row) }
 
     /// Stops the process, then starts the same command again in the same folder, detached like the original.
-    // shortcut: the command comes from `ps`, so arguments lose their quoting and the original environment (PORT=…, NODE_ENV)
-    // is replaced by the login shell's; fine for dev servers, read KERN_PROCARGS2 if a restart must keep them.
     func restart(_ row: ProcessRow) {
         let folder = row.workingDirectory.isEmpty ? NSHomeDirectory() : row.workingDirectory
-        let log = NSHomeDirectory() + "/Library/Logs/ProcessBar-\(row.name).log"
-        send(SIGTERM, to: row)
+        guard send(SIGTERM, to: row) else { return }
         DispatchQueue.global().async { [weak self] in
-            Self.killIfStillRunning(row.pid)
-            let shell = Process()
-            shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            shell.arguments = ["-lc", "cd \(quoted(folder)) && nohup \(row.command) > \(quoted(log)) 2>&1 &"]
+            Self.killIfStillRunning(row.tree)
             do {
-                try shell.run()
-                shell.waitUntilExit()
+                try Self.relaunch(row.command, in: folder, name: row.name)
             } catch {
                 Task { @MainActor in self?.message = "Relance de \(row.name) : \(error.localizedDescription)" }
             }
@@ -85,17 +109,36 @@ final class ProcessModel: ObservableObject {
         }
     }
 
-    /// Some processes catch SIGTERM and keep running, so after 5 s they get SIGKILL.
-    nonisolated static func killIfStillRunning(_ pid: Int32) {
-        for _ in 0..<50 where kill(pid, 0) == 0 { usleep(100_000) }
-        if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+    // shortcut: the command comes from `ps`, so arguments lose their quoting and the original environment (PORT=…, NODE_ENV)
+    // is replaced by the login shell's; fine for dev servers, read KERN_PROCARGS2 if a restart must keep them.
+    nonisolated static func relaunch(_ command: String, in folder: String, name: String) throws {
+        // A `/` in the name (`pnpm @scope/api`) would point the log into a missing folder and zsh would skip the command.
+        let log = NSHomeDirectory() + "/Library/Logs/ProcessBar-\(name.replacingOccurrences(of: "/", with: "-")).log"
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        shell.arguments = ["-lc", "cd \(quoted(folder)) && nohup \(command) > \(quoted(log)) 2>&1 &"]
+        try shell.run()
+        shell.waitUntilExit()
+        guard shell.terminationStatus == 0 else { throw RelaunchError.shellFailed(shell.terminationStatus) }
+    }
+
+    enum RelaunchError: Error { case shellFailed(Int32) }
+
+    /// Some processes catch SIGTERM and keep running, so after 5 s the survivors get SIGKILL.
+    /// The whole tree: a killed parent never passes SIGKILL on, so `vite` would outlive its `pnpm`.
+    nonisolated static func killIfStillRunning(_ pids: [Int32]) {
+        let alive = { pids.filter { kill($0, 0) == 0 } }
+        for _ in 0..<50 where !alive().isEmpty { usleep(100_000) }
+        alive().forEach { kill($0, SIGKILL) }
     }
 
     /// A process that already exited (ESRCH) counts as sent: the row was only stale.
+    /// Children get the signal too, so pausing or stopping `pnpm dev` also reaches the server it started.
     @discardableResult
     private func send(_ signal: Int32, to row: ProcessRow) -> Bool {
         let sent = kill(row.pid, signal) == 0 || errno == ESRCH
         message = sent ? nil : "\(row.name) (\(row.pid)) : \(String(cString: strerror(errno)))"
+        if sent { row.descendants.forEach { kill($0, signal) } }
         refreshSoon()
         return sent
     }
@@ -114,12 +157,15 @@ final class ProcessModel: ObservableObject {
 struct ProcessList: View {
     @ObservedObject var model: ProcessModel
     @State private var armedStop: Int32?
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header("Claude")
             ForEach(model.sessions) { row in HoverRow { line(row) { confirmStop(row) } } }
+            if !model.commands.isEmpty {
+                header("Commandes")
+                ForEach(model.commands) { row in HoverRow { line(row) { confirmStop(row) } } }
+            }
             if !model.orphans.isEmpty {
                 HStack {
                     header("Orphelins")
@@ -129,14 +175,11 @@ struct ProcessList: View {
                 }
                 ForEach(model.orphans) { row in HoverRow { line(row) { model.stop(row) } } }
             }
-            if let message = model.message {
-                Text(message).font(.caption).foregroundStyle(.red)
+            ForEach([model.scanError, model.message].compactMap { $0 }, id: \.self) { problem in
+                Text(problem).font(.caption).foregroundStyle(.red)
             }
             Divider()
             HStack {
-                Toggle("Au démarrage", isOn: $launchAtLogin)
-                    .toggleStyle(.checkbox).font(.caption)
-                    .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
                 Spacer()
                 Button(action: model.refresh) { Image(systemName: "arrow.clockwise") }.help("Actualiser")
                 Button { NSApplication.shared.terminate(nil) } label: { Image(systemName: "power") }.help("Quitter")
@@ -168,18 +211,26 @@ struct ProcessList: View {
         HStack(spacing: 8) {
             Circle().fill(color(row.status)).frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title(row)).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(row.title).lineLimit(1)
+                    if !row.isClaudeSession {
+                        ForEach(row.ports, id: \.self) { port in
+                            Link(":\(port)", destination: URL(string: "http://localhost:\(port)")!)
+                                .font(.caption.monospacedDigit())
+                                .help("Ouvrir http://localhost:\(port)")
+                        }
+                    }
+                }
                 Text(row.summary()).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer()
             Text(row.ageSeconds.shortDuration).font(.caption).foregroundStyle(.secondary)
             if row.status == .stopped {
                 IconButton(symbol: "play.circle.fill", help: "Reprendre", hover: .green) { model.resume(row) }
-            } else if !row.isClaudeSession {
-                // Pausing a terminal's foreground job hands the prompt back to the shell, which reads as a dead session.
+            } else if canPause(row) {
                 IconButton(symbol: "pause.circle.fill", help: "Mettre en pause", hover: .orange) { model.pause(row) }
             }
-            if !row.isClaudeSession {
+            if canRestart(row) {
                 IconButton(symbol: "arrow.clockwise.circle.fill", help: "Relancer", hover: .blue) { model.restart(row) }
             }
             if armedStop == row.pid {
@@ -191,8 +242,14 @@ struct ProcessList: View {
         .help("\(label(row.status)) · PID \(row.pid) · \(Int(row.cpuPercent)) % CPU · \(row.memoryKB / 1024) Mo\n\(row.command)")
     }
 
-    private func title(_ row: ProcessRow) -> String {
-        row.isClaudeSession ? "Claude" : row.name
+    /// Pausing a terminal's foreground job hands the prompt back to the shell, which reads as a dead session.
+    private func canPause(_ row: ProcessRow) -> Bool {
+        row.isDetached && !row.isClaudeSession
+    }
+
+    /// A restarted command runs under launchd, so anything not already orphaned would turn into an orphan.
+    private func canRestart(_ row: ProcessRow) -> Bool {
+        row.parentPid == 1 && !row.isClaudeSession
     }
 
     private func color(_ status: ProcessRow.Status) -> Color {
@@ -208,15 +265,6 @@ struct ProcessList: View {
         case .active: "En ligne : travaille"
         case .waiting: "En attente"
         case .stopped: "Stoppé, mais pas éteint"
-        }
-    }
-
-    private func setLaunchAtLogin(_ enabled: Bool) {
-        do {
-            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-        } catch {
-            model.message = "Démarrage automatique : \(error.localizedDescription)"
-            launchAtLogin = SMAppService.mainApp.status == .enabled
         }
     }
 }
