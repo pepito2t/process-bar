@@ -12,17 +12,25 @@ struct Subagent: Identifiable, Sendable, Decodable, Equatable {
     enum CodingKeys: String, CodingKey { case description, model, spawnDepth, finished }
 }
 
+/// What Claude Code writes about each running session; `status` is `busy`, `shell` or `idle`.
+struct ClaudeSession: Decodable {
+    let sessionId: String
+    let status: String?
+}
+
 enum ClaudeSubagents {
     /// A sub-agent killed with its session never gets `finished`; a silent transcript gives it away.
     static let staleAfter: TimeInterval = 600
+    static let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
 
-    static func running(in pid: Int32, claudeHome: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude"),
-                        now: Date = Date()) -> [Subagent] {
-        struct Session: Decodable { let sessionId: String }
-        guard let data = FileManager.default.contents(atPath: claudeHome.appendingPathComponent("sessions/\(pid).json").path),
-              // A file caught mid-write fails to decode; the next scan two seconds later reads it whole.
-              let session = try? JSONDecoder().decode(Session.self, from: data),
-              let folder = subagentsFolder(of: session.sessionId, claudeHome: claudeHome),
+    static func session(of pid: Int32, claudeHome: URL = home) -> ClaudeSession? {
+        guard let data = FileManager.default.contents(atPath: claudeHome.appendingPathComponent("sessions/\(pid).json").path) else { return nil }
+        // A file caught mid-write fails to decode; the next scan two seconds later reads it whole.
+        return try? JSONDecoder().decode(ClaudeSession.self, from: data)
+    }
+
+    static func running(in session: ClaudeSession, claudeHome: URL = home, now: Date = Date()) -> [Subagent] {
+        guard let folder = subagentsFolder(of: session.sessionId, claudeHome: claudeHome),
               let files = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
         else { return [] }
         return files.filter { $0.hasSuffix(".meta.json") }.compactMap { file -> Subagent? in

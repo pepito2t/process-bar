@@ -47,6 +47,12 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try row("1 2 01:00 18.1 100 ttys001 thomas S+ claude").status == .active)
     #expect(try row("1 2 01:00 0.0 100 ttys001 thomas S+ claude").status == .waiting)
     #expect(try row("1 2 01:00 0.0 100 ttys001 thomas T node").status == .stopped)
+    var thinking = try row("1 2 01:00 0.0 100 ttys001 thomas S+ claude")
+    thinking.agentStatus = "busy"
+    #expect(thinking.status == .active)
+    var idle = try row("1 2 01:00 18.1 100 ttys001 thomas S+ claude")
+    idle.agentStatus = "idle"
+    #expect(idle.status == .waiting)
     #expect(try row("1 2 01:00 0.0 0 ?? thomas Z node").status == .stopped)
 }
 
@@ -167,7 +173,7 @@ private func row(_ line: String) throws -> ProcessRow {
     let folder = home.appendingPathComponent("projects/-Users-t-orbit/s-1/subagents")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: home.appendingPathComponent("sessions"), withIntermediateDirectories: true)
-    try Data(#"{"pid":42,"sessionId":"s-1","cwd":"/Users/t/orbit"}"#.utf8).write(to: home.appendingPathComponent("sessions/42.json"))
+    try Data(#"{"pid":42,"sessionId":"s-1","cwd":"/Users/t/orbit","status":"busy"}"#.utf8).write(to: home.appendingPathComponent("sessions/42.json"))
     let agents = [
         ("a1", #"{"description":"Forges unifiées","model":"opus","spawnDepth":1}"#),
         ("a2", #"{"description":"API docs","model":"sonnet","spawnDepth":2}"#),
@@ -181,10 +187,12 @@ private func row(_ line: String) throws -> ProcessRow {
     let now = Date()
     try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3_600)],
                                           ofItemAtPath: folder.appendingPathComponent("agent-a4.jsonl").path)
-    let running = ClaudeSubagents.running(in: 42, claudeHome: home, now: now)
+    let session = try #require(ClaudeSubagents.session(of: 42, claudeHome: home))
+    #expect(session.status == "busy")
+    let running = ClaudeSubagents.running(in: session, claudeHome: home, now: now)
     #expect(running.map(\.description) == ["Forges unifiées", "API docs"])
     #expect(running.map(\.model) == ["opus", "sonnet"])
-    #expect(ClaudeSubagents.running(in: 7, claudeHome: home, now: now).isEmpty)
+    #expect(ClaudeSubagents.session(of: 7, claudeHome: home) == nil)
 }
 
 @Test func durationsReadLikeTheDesign() {

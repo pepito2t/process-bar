@@ -23,6 +23,8 @@ struct ProcessRow: Identifiable, Sendable {
     /// The agent session this one runs under (`claude -p` started by Claude, Codex running Claude…).
     var parentAgent: Int32?
     var subagents: [Subagent] = []
+    /// The state the agent reports itself, more honest than CPU while it waits on the model.
+    var agentStatus: String?
 
     var id: Int32 { pid }
     var tree: [Int32] { [pid] + descendants }
@@ -97,7 +99,11 @@ struct ProcessRow: Identifiable, Sendable {
 
     var status: Status {
         if state.hasPrefix("T") || state.hasPrefix("Z") { return .stopped }
-        return state.hasPrefix("R") || cpuPercent >= 1 ? .active : .waiting
+        switch agentStatus {
+        case "busy", "shell": return .active
+        case "idle": return .waiting
+        default: return state.hasPrefix("R") || cpuPercent >= 1 ? .active : .waiting
+        }
     }
 
     enum Status { case active, waiting, stopped }
@@ -163,7 +169,10 @@ enum ProcessScanner {
             var row = row
             row.workingDirectory = workingDirectory(of: row.pid)
             row.gitRoot = gitRoot(of: row.workingDirectory)
-            if row.name == "claude" { row.subagents = ClaudeSubagents.running(in: row.pid) }
+            if row.name == "claude", let session = ClaudeSubagents.session(of: row.pid) {
+                row.agentStatus = session.status
+                row.subagents = ClaudeSubagents.running(in: session)
+            }
             row.descendants = descendants(of: row.pid, children: children)
             row.ports = Set(row.tree.flatMap { listening[$0] ?? [] }).sorted()
             if let shell = parent(row), shell.isShell, let agent = parent(shell), agent.isAgentSession { row.launchedBy = agent.title }
