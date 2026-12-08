@@ -77,12 +77,18 @@ final class ProcessModel: ObservableObject {
         update = .installing
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                Result {
+                Result { () -> Bool in
+                    // The clone may have moved to another branch or gained local work since the check.
+                    guard try Updater.newerCommit(in: installed.source, than: installed.commit) != nil else { return false }
                     try Updater.build(installed.source)
                     try Updater.reinstall(from: installed.source)
+                    return true
                 }
             }.value
-            if case .failure = result { self?.update = .failed }
+            switch result {
+            case .success(let installing): if !installing { self?.update = nil }
+            case .failure: self?.update = .failed
+            }
         }
     }
 
