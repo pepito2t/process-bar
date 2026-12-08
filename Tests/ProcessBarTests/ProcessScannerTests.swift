@@ -90,13 +90,19 @@ private func row(_ line: String) throws -> ProcessRow {
 
 @Test func parsesDockerContainers() throws {
     let output = #"""
-    {"ID":"ced60201a9c6","Image":"greenmail/standalone:2.1.4","Names":"orbit-greenmail","Ports":"0.0.0.0:3025->3025/tcp, [::]:3025->3025/tcp, 3110/tcp, 0.0.0.0:3143->3143/tcp","State":"running","Status":"Up 4 hours"}
-    {"ID":"7ace088d810b","Image":"postgres:16","Names":"in-vent-db-1","Ports":"","State":"exited","Status":"Exited (0) 2 hours ago"}
+    {"ID":"ced60201a9c6","Image":"greenmail/standalone:2.1.4","Names":"orbit-greenmail","Labels":"org.opencontainers.image.version=22.04","Ports":"0.0.0.0:3025->3025/tcp, [::]:3025->3025/tcp, 3110/tcp, 0.0.0.0:3143->3143/tcp","State":"running","Status":"Up 4 hours"}
+    {"ID":"7ace088d810b","Image":"postgres:16","Labels":"com.docker.compose.project.config_files=/p/in-vent/compose.yml,/p/in-vent/compose.dev.yml,com.docker.compose.project.working_dir=/p/in-vent,com.docker.compose.project=in-vent,com.docker.compose.service=db","Names":"in-vent-db-1","Ports":"","State":"exited","Status":"Exited (0) 2 hours ago"}
     """#
     let containers = try Docker.parse(output)
     #expect(containers.map(\.name) == ["orbit-greenmail", "in-vent-db-1"])
     #expect(containers[0].isRunning && containers[0].ports == [3025, 3143])
     #expect(!containers[1].isRunning && containers[1].ports.isEmpty)
+    #expect(containers[0].compose == nil)
+    let compose = try #require(containers[1].compose)
+    #expect(compose == Container.Compose(project: "in-vent", service: "db", folder: "/p/in-vent",
+                                         files: ["/p/in-vent/compose.yml", "/p/in-vent/compose.dev.yml"]))
+    #expect(compose.arguments == ["compose", "--project-directory", "/p/in-vent", "--project-name", "in-vent",
+                                  "--file", "/p/in-vent/compose.yml", "--file", "/p/in-vent/compose.dev.yml"])
 }
 
 @Test func namesSayWhatRuns() throws {

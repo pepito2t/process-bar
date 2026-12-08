@@ -7,12 +7,51 @@ struct Container: Identifiable, Sendable, Decodable {
     let state: String
     let status: String
     let publishedPorts: String
+    let labels: String
 
     enum CodingKeys: String, CodingKey {
-        case id = "ID", name = "Names", image = "Image", state = "State", status = "Status", publishedPorts = "Ports"
+        case id = "ID", name = "Names", image = "Image", state = "State", status = "Status", publishedPorts = "Ports", labels = "Labels"
     }
 
     var isRunning: Bool { state == "running" }
+
+    struct Compose: Equatable {
+        let project: String
+        let service: String
+        let folder: String
+        let files: [String]
+
+        /// `docker compose` arguments that reach this project from anywhere.
+        var arguments: [String] {
+            ["compose", "--project-directory", folder, "--project-name", project] + files.flatMap { ["--file", $0] }
+        }
+    }
+
+    /// Set when `docker compose` created the container, which is what makes a rebuild possible.
+    var compose: Compose? {
+        let values = labelValues
+        guard let project = values["com.docker.compose.project"], let service = values["com.docker.compose.service"],
+              let folder = values["com.docker.compose.project.working_dir"] else { return nil }
+        let files = values["com.docker.compose.project.config_files"]?.split(separator: ",").map(String.init) ?? []
+        return Compose(project: project, service: service, folder: folder, files: files)
+    }
+
+    /// `docker ps` joins labels with commas, and a value can hold commas too (several compose files),
+    /// so a piece without `=` belongs to the value before it.
+    private var labelValues: [String: String] {
+        var values: [String: String] = [:]
+        var lastKey: String?
+        for piece in labels.split(separator: ",") {
+            if let equals = piece.firstIndex(of: "=") {
+                let key = String(piece[..<equals])
+                values[key] = String(piece[piece.index(after: equals)...])
+                lastKey = key
+            } else if let lastKey {
+                values[lastKey, default: ""] += "," + piece
+            }
+        }
+        return values
+    }
 
     /// Host side of each mapping: `0.0.0.0:3025->3025/tcp, [::]:3025->3025/tcp, 8080/tcp` gives [3025].
     var ports: [Int] {

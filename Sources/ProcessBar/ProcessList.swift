@@ -155,6 +155,20 @@ struct ProcessList: View {
                 model.openInTerminal(["exec", "-it", container.id, "sh"], of: container, title: "shell " + container.name)
             }
         }
+        if let compose = container.compose {
+            Divider()
+            Button("Rebuild " + compose.service) {
+                model.openInTerminal(compose.arguments + ["up", "--detach", "--build", compose.service], of: container,
+                                     title: "rebuild " + compose.service, keepOpen: true)
+            }
+            Button("Rebuild Project " + compose.project) {
+                model.openInTerminal(compose.arguments + ["up", "--detach", "--build"], of: container,
+                                     title: "rebuild " + compose.project, keepOpen: true)
+            }
+            Button("Stop Project " + compose.project) {
+                model.openInTerminal(compose.arguments + ["stop"], of: container, title: "stop " + compose.project)
+            }
+        }
         Divider()
         Button("Copy Name") { copy(container.name) }
         Button("Copy ID") { copy(container.id) }

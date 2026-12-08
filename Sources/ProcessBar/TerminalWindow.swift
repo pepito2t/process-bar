@@ -25,9 +25,10 @@ enum TerminalWindow {
         + "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
 
     /// Runs `command` in a new terminal: a Rex block when Rex is installed, else a Terminal.app window.
-    static func open(_ command: [String], title: String) throws -> App {
+    /// `keepOpen` leaves the output readable after the command ends, as a failed build needs.
+    static func open(_ command: [String], title: String, keepOpen: Bool = false) throws -> App {
         if FileManager.default.isExecutableFile(atPath: rex) {
-            _ = try ProcessScanner.run(rex, ["run", "--label", title, "--"] + command)
+            _ = try ProcessScanner.run(rex, ["run", "--label", title] + (keepOpen ? ["--keep-open"] : []) + ["--"] + command)
             return .bundle("com.superlogical.rex")
         }
         let line = command.map(quoted).joined(separator: " ")
