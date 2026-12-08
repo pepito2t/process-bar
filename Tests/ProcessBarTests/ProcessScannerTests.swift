@@ -1,3 +1,4 @@
+import AppKit
 import Testing
 @testable import ProcessBar
 
@@ -35,7 +36,7 @@ private func row(_ line: String) throws -> ProcessRow {
 
 @Test func recognisesClaudeSessions() throws {
     let attached = try row("65038 64954 20:26:59 18.1 473520 ttys002 thomas S+ claude")
-    #expect(attached.isClaudeSession && !attached.isDetached)
+    #expect(attached.isAgentSession && !attached.isDetached)
     #expect(try row("9999 1 3-01:00:00 0.0 1000 ?? thomas S claude --resume").isDetached)
 }
 
@@ -56,8 +57,8 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(session.summary(home: "/Users/t") == "MasterJAM · terminal ttys002")
     var server = try row("36590 36588 01:00 0.0 1 ?? thomas S node /x/bin/pnpm dev")
     server.workingDirectory = "/Users/t/Developer/TMBK/folio"
-    server.launchedByClaude = true
-    #expect(server.summary(home: "/Users/t") == "TMBK/folio · lancé par Claude")
+    server.launchedBy = "Codex"
+    #expect(server.summary(home: "/Users/t") == "TMBK/folio · started by Codex")
     #expect(try row("22125 21861 01:00 0.0 1 ttys002 thomas S+ ssh cyclops@hepaistos").summary(home: "/Users/t") == "terminal ttys002")
 }
 
@@ -68,22 +69,42 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try row("1 1 01:00 0.0 1 ?? t S npm exec vite --port 5173").name == "npm exec vite")
     #expect(try row("1 1 01:00 0.0 1 ?? t S /usr/bin/python3 -u manage.py runserver").name == "manage")
     #expect(try row("1 1 01:00 0.0 1 ?? t S env PORT=3000 NODE_ENV=dev node server.js").name == "server")
-    #expect(try row("1 1 01:00 0.0 1 ttys001 t S+ claude --continue").isClaudeSession)
+    #expect(try row("1 1 01:00 0.0 1 ttys001 t S+ claude --continue").title == "Claude Code")
+    #expect(try row("1 1 01:00 0.0 1 ttys001 t S+ /opt/homebrew/bin/codex").isAgentSession)
 }
 
 @Test func commandsAreWhatAShellStarted() throws {
-    let command = { (line: String, parent: String) in
-        ProcessScanner.isCommand(try row(line), parent: try row(parent), user: "thomas")
+    let command = { (line: String, parent: String, grandparent: String) in
+        ProcessScanner.isCommand(try row(line), parent: try row(parent), grandparent: try row(grandparent), user: "thomas")
     }
+    let login = "21860 1 01:00 0.0 1 ttys002 root Ss login -pf thomas"
     let terminal = "21861 21860 01:00 0.0 1 ttys002 thomas Ss -zsh"
+    let claude = "94161 92062 01:00 0.0 1 ttys007 thomas S+ claude"
     let claudeShell = "36588 94161 01:00 0.0 1 ?? thomas S /bin/zsh -c source /Users/thomas/.claude/shell-snapshots/s.sh && eval 'pnpm dev'"
-    #expect(try command("22125 21861 01:00 0.0 1 ttys002 thomas S+ ssh cyclops@hepaistos", terminal))
-    #expect(try command("36590 36588 01:00 0.0 1 ?? thomas S node /x/bin/pnpm dev", claudeShell))
-    #expect(try row(claudeShell).isClaudeShell)
-    #expect(try !command("2 1 01:00 0.0 1 ttys002 thomas S+ vite", "1 9 01:00 0.0 1 ttys002 thomas S+ sh -c vite"))
-    #expect(try !command("48841 45813 01:00 0.0 1 ttys001 thomas S+ claude --continue", terminal))
-    #expect(try !command("48932 48841 01:00 0.0 1 ttys001 thomas S+ npm exec chrome-devtools-mcp", "48841 45813 01:00 0.0 1 ttys001 thomas S+ claude"))
-    #expect(try !command("21862 21861 01:00 0.0 1 ttys002 thomas S+ bash", terminal))
+    let codexShell = "500 400 01:00 0.0 1 ?? thomas S /bin/bash -lc 'npm run dev'"
+    let codex = "400 300 01:00 0.0 1 ttys003 thomas S+ codex"
+    #expect(try command("22125 21861 01:00 0.0 1 ttys002 thomas S+ ssh cyclops@hepaistos", terminal, login))
+    #expect(try command("36590 36588 01:00 0.0 1 ?? thomas S node /x/bin/pnpm dev", claudeShell, claude))
+    #expect(try command("501 500 01:00 0.0 1 ?? thomas S npm run dev", codexShell, codex))
+    #expect(try !command("2 1 01:00 0.0 1 ttys002 thomas S+ vite", "1 9 01:00 0.0 1 ttys002 thomas S+ sh -c vite", "9 8 01:00 0.0 1 ttys002 thomas S+ npm run dev"))
+    #expect(try !command("48841 45813 01:00 0.0 1 ttys001 thomas S+ claude --continue", terminal, login))
+    #expect(try !command("48932 94161 01:00 0.0 1 ttys001 thomas S+ npm exec chrome-devtools-mcp", claude, terminal))
+    #expect(try !command("21862 21861 01:00 0.0 1 ttys002 thomas S+ bash", terminal, login))
+}
+
+@Test func durationsReadLikeTheDesign() {
+    #expect(30.shortDuration == "<1m")
+    #expect((42 * 60).shortDuration == "42m")
+    #expect((4 * 3_600 + 30).shortDuration == "4h")
+    #expect((2 * 3_600 + 5 * 60).shortDuration == "2h 05m")
+    #expect((3 * 86_400 + 7).shortDuration == "3d")
+}
+
+@Test func menuBarIconGrowsWithTheOrphanCount() {
+    let calm = MenuBarIcon.image(orphans: 0)
+    let alert = MenuBarIcon.image(orphans: 3)
+    #expect(calm.size == NSSize(width: 18, height: 18) && calm.isTemplate)
+    #expect(alert.size.width > 21 && alert.size.height == 18)
 }
 
 @Test func treeCoversEveryDescendant() throws {

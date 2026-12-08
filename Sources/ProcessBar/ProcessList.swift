@@ -1,0 +1,235 @@
+import ServiceManagement
+import SwiftUI
+
+struct ProcessList: View {
+    @ObservedObject var model: ProcessModel
+    @State private var armedStop: Int32?
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        VStack(spacing: 0) {
+            section("Agents", rows: model.agents) { row in
+                line(row, showsStatus: true) { confirmStop(row) }
+            }
+            section("Commands", rows: model.commands) { row in
+                line(row) { confirmStop(row) }
+            }
+            section("Orphans", rows: model.orphans, alert: true) { row in
+                line(row) { model.stop(row) }
+            }
+            if model.agents.isEmpty && model.commands.isEmpty && model.orphans.isEmpty {
+                Text("Nothing running").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                Divider()
+            }
+            ForEach([model.scanError, model.message].compactMap { $0 }, id: \.self) { problem in
+                Text(problem).font(.system(size: 10.5)).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            footer
+        }
+        .frame(width: 300)
+        .background(GeometryReader { RoundedWindow(radius: 12, contentHeight: $0.size.height) })
+        .onAppear(perform: model.refresh)
+    }
+
+    @ViewBuilder
+    private func section(
+        _ title: String, rows: [ProcessRow], alert: Bool = false,
+        @ViewBuilder row: @escaping (ProcessRow) -> some View
+    ) -> some View {
+        if !rows.isEmpty {
+            HStack(spacing: 6) {
+                Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
+                Text("\(rows.count)")
+                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(alert ? Color.red : Color.secondary)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(alert ? Color.red.opacity(0.1) : Color.primary.opacity(0.08)))
+                Spacer()
+                if alert {
+                    Button("Stop all") { rows.forEach { model.stop($0) } }
+                        .buttonStyle(.borderless).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                }
+            }
+            .padding(EdgeInsets(top: 10, leading: 12, bottom: 3, trailing: 12))
+            ForEach(rows) { item in
+                if item.id != rows.first?.id { Divider().padding(.horizontal, 12).opacity(0.6) }
+                row(item)
+            }
+            Divider()
+        }
+    }
+
+    private func line(_ row: ProcessRow, showsStatus: Bool = false, stop: @escaping () -> Void) -> some View {
+        HStack(spacing: 9) {
+            Circle().fill(showsStatus ? color(row.status) : .clear).frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(row.title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                    Spacer()
+                    Text(row.ageSeconds.shortDuration).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 8) {
+                    Text(row.summary()).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    if !row.isAgentSession {
+                        HStack(spacing: 6) {
+                            ForEach(row.ports, id: \.self) { port in
+                                // `String(port)`: interpolating into the title would localise it to `:5'173`.
+                                Link(":" + String(port), destination: URL(string: "http://localhost:\(port)")!)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .help("Open http://localhost:\(port)")
+                            }
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 0) {
+                if row.status == .stopped {
+                    IconButton(symbol: "play.fill", help: "Resume", hover: .green) { model.resume(row) }
+                } else if canPause(row) {
+                    IconButton(symbol: "pause.fill", help: "Pause", hover: .orange) { model.pause(row) }
+                }
+                if canRestart(row) {
+                    IconButton(symbol: "arrow.clockwise", help: "Restart", hover: .blue) { model.restart(row) }
+                }
+                if armedStop == row.pid {
+                    Button("Stop?", role: .destructive, action: stop)
+                        .buttonStyle(.borderless).foregroundStyle(.red).font(.system(size: 10.5, weight: .semibold))
+                } else {
+                    IconButton(symbol: "stop.fill", help: "Stop", hover: .red, action: stop)
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .help("\(label(row.status)) · PID \(row.pid) · \(Int(row.cpuPercent))% CPU · \(row.memoryKB / 1024) MB\n\(row.command)")
+    }
+
+    private var footer: some View {
+        HStack {
+            Toggle("Launch at login", isOn: $launchAtLogin)
+                .toggleStyle(.checkbox).font(.system(size: 11))
+                .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
+            Spacer()
+            HStack(spacing: 2) {
+                IconButton(symbol: "arrow.clockwise", help: "Refresh", hover: .primary, size: 22, action: model.refresh)
+                IconButton(symbol: "power", help: "Quit", hover: .primary, size: 22) { NSApplication.shared.terminate(nil) }
+            }
+        }
+        .padding(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
+    }
+
+    /// Confirmed by a second click in place: a modal dialog closes the MenuBarExtra panel under it.
+    private func confirmStop(_ row: ProcessRow) {
+        guard armedStop == row.pid else {
+            armedStop = row.pid
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if armedStop == row.pid { armedStop = nil } }
+            return
+        }
+        armedStop = nil
+        model.stop(row)
+    }
+
+    /// Pausing a terminal's foreground job hands the prompt back to the shell, which reads as a dead session.
+    private func canPause(_ row: ProcessRow) -> Bool {
+        row.isDetached && !row.isAgentSession
+    }
+
+    /// A restarted command runs under launchd, so anything not already orphaned would turn into an orphan.
+    private func canRestart(_ row: ProcessRow) -> Bool {
+        row.parentPid == 1 && !row.isAgentSession
+    }
+
+    private func color(_ status: ProcessRow.Status) -> Color {
+        switch status {
+        case .active: .green
+        case .waiting: .orange
+        case .stopped: .red
+        }
+    }
+
+    private func label(_ status: ProcessRow.Status) -> String {
+        switch status {
+        case .active: "Working"
+        case .waiting: "Waiting"
+        case .stopped: "Stopped, still alive"
+        }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            model.message = "Launch at login: \(error.localizedDescription)"
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+    }
+}
+
+/// Grey at rest; on hover the glyph takes its colour over a faint tint of it.
+struct IconButton: View {
+    let symbol: String
+    let help: String
+    let hover: Color
+    var size: CGFloat = 21
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size == 21 ? 10 : 12, weight: .semibold))
+                .foregroundStyle(hovering ? hover : .secondary)
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: 5).fill(hover.opacity(hovering ? 0.14 : 0)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+/// The MenuBarExtra panel ignores SwiftUI shapes, so its corners are rounded on the AppKit side.
+/// It also grows with its content but never shrinks while open, so the window follows `contentHeight`.
+struct RoundedWindow: NSViewRepresentable {
+    let radius: CGFloat
+    let contentHeight: CGFloat
+
+    func makeNSView(context: Context) -> NSView { WindowHook(radius: radius) }
+    func updateNSView(_ view: NSView, context: Context) { (view as? WindowHook)?.fit(contentHeight) }
+
+    private final class WindowHook: NSView {
+        /// Keeps the top edge under the menu bar, like the panel does when it grows.
+        func fit(_ height: CGFloat) {
+            guard let window, height > 0 else { return }
+            var frame = window.frame
+            let extra = height - window.contentRect(forFrameRect: frame).height
+            guard abs(extra) > 0.5 else { return }
+            let top = frame.maxY
+            frame.size.height += extra
+            frame.origin.y = top - frame.size.height
+            window.setFrame(frame, display: true)
+            window.invalidateShadow()
+        }
+
+        let radius: CGFloat
+        init(radius: CGFloat) { self.radius = radius; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            guard let window, let frame = window.contentView?.superview else { return }
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            frame.wantsLayer = true
+            frame.layer?.cornerRadius = radius
+            frame.layer?.cornerCurve = .continuous
+            frame.layer?.masksToBounds = true
+            window.invalidateShadow()
+        }
+    }
+}
