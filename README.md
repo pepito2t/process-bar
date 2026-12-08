@@ -83,7 +83,9 @@ Docker and Colima are optional. The app looks for `docker` and `colima` in `/opt
 
 ### Updates
 
-The app updates itself. At launch and every 6 hours it fetches `main` in the folder you installed from. When there is something new, it pulls, builds in the background and reinstalls itself as soon as the panel is closed. The output of the last update is in `~/Library/Logs/ProcessBar-update.log`.
+At launch and every 6 hours, the app checks `main` in the folder you installed from. When there is something new, a line at the bottom of the panel says **Update available** with an **Update** button. Nothing is installed until you click it. The app then pulls, builds and restarts itself, and says **Updated to …** the next time you open the panel.
+
+If it fails, **Log** opens `~/Library/Logs/ProcessBar-update.log`. Hover over the power button to see which version you run.
 
 A clone that is on another branch, or has local changes or commits, is left alone. To update it by hand: `git pull && ./install.sh`.
 
