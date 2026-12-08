@@ -166,3 +166,39 @@ func switchesTheTmuxClientToThePaneHoldingTheProcess() throws {
     let client = try TerminalWindow.screenClient(of: try #require(chain.last), cli: screen)
     #expect(ProcessScanner.parentPid(of: client) == attached.processIdentifier)
 }
+
+@Test func findsANewerMainOnlyInACleanCloneOnMain() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("updater-\(getpid())").path
+    try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    @discardableResult
+    func git(_ folder: String, _ arguments: String...) throws -> String {
+        try ProcessScanner.run("/usr/bin/git", ["-C", folder, "-c", "user.name=t", "-c", "user.email=t@t"] + arguments)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    try git(root, "init", "--quiet", "--bare", "-b", "main", "origin.git")
+    try git(root, "clone", "--quiet", "origin.git", "mine")
+    try git(root, "clone", "--quiet", "origin.git", "theirs")
+    let mine = root + "/mine", theirs = root + "/theirs"
+    try "one".write(toFile: mine + "/file", atomically: true, encoding: .utf8)
+    try git(mine, "add", "file")
+    try git(mine, "commit", "--quiet", "-m", "one")
+    try git(mine, "push", "--quiet", "origin", "main")
+    let built = try git(mine, "rev-parse", "HEAD")
+    #expect(try Updater.newerCommit(in: mine, than: built) == nil)
+
+    try git(theirs, "pull", "--quiet", "origin", "main")
+    try git(theirs, "commit", "--quiet", "--allow-empty", "-m", "two")
+    try git(theirs, "push", "--quiet", "origin", "main")
+    let latest = try git(theirs, "rev-parse", "HEAD")
+    #expect(try Updater.newerCommit(in: mine, than: built) == latest)
+
+    try "edited".write(toFile: mine + "/file", atomically: true, encoding: .utf8)
+    #expect(try Updater.newerCommit(in: mine, than: built) == nil)
+    try git(mine, "checkout", "--quiet", "file")
+    try git(mine, "commit", "--quiet", "--allow-empty", "-m", "local")
+    #expect(try Updater.newerCommit(in: mine, than: built) == nil)
+    try git(mine, "reset", "--quiet", "--hard", built)
+    try git(mine, "checkout", "--quiet", "-b", "feature")
+    #expect(try Updater.newerCommit(in: mine, than: built) == nil)
+}
