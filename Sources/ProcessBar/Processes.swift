@@ -18,6 +18,8 @@ struct ProcessRow: Identifiable, Sendable {
     var descendants: [Int32] = []
     /// The agent whose shell started this command (`Claude Code`, `Codex`…), nil for a person's terminal.
     var launchedBy: String?
+    /// The enclosing git repository of `workingDirectory`, if any.
+    var gitRoot: String?
 
     var id: Int32 { pid }
     var tree: [Int32] { [pid] + descendants }
@@ -33,6 +35,7 @@ struct ProcessRow: Identifiable, Sendable {
         }
         guard let first = words.popFirst() else { return Self.program(firstWord) }
         let program = Self.program(first)
+        if program == "ssh", let destination = Self.sshDestination(words) { return "ssh \(destination)" }
         guard Self.packageManagers.contains(program) else { return program }
         let task = words.filter { !$0.hasPrefix("-") }.prefix(2)
         let shown = ["run", "exec", "x", "dlx"].contains(task.first ?? "") ? task : task.prefix(1)
@@ -45,6 +48,16 @@ struct ProcessRow: Identifiable, Sendable {
     static let agentLabels = ["claude": "Claude Code", "codex": "Codex", "opencode": "opencode"]
     static let interpreters: Set = ["node", "python", "python3", "ruby", "deno", "env"]
     static let packageManagers: Set = ["npm", "pnpm", "yarn", "npx", "bun", "bunx", "uv"]
+
+    /// The machine an `ssh` goes to: its first argument that is neither an option nor an option's value (`-p 22`).
+    private static func sshDestination(_ arguments: ArraySlice<String>) -> String? {
+        var arguments = arguments
+        while let argument = arguments.popFirst() {
+            guard argument.hasPrefix("-") else { return argument }
+            if argument.count == 2, let option = argument.last, "BbcDEeFIiJLlmOoPpQRSWw".contains(option) { arguments.removeFirst() }
+        }
+        return nil
+    }
 
     private static func program(_ path: String) -> String {
         let file = (path as NSString).lastPathComponent
@@ -65,17 +78,18 @@ struct ProcessRow: Identifiable, Sendable {
 
     /// Where it runs and who started it.
     func summary(home: String = NSHomeDirectory()) -> String {
-        var folder = workingDirectory
-        for prefix in [home + "/Developer/", home + "/"] where folder.hasPrefix(prefix) {
-            folder = String(folder.dropFirst(prefix.count))
-            break
+        let origin = launchedBy.map { "started by \($0)" } ?? (isAgentSession && isDetached ? "detached" : "")
+        return [project(home: home), origin].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// The repository name (with the subfolder when deeper, `folio/frontend`), else the folder name.
+    func project(home: String = NSHomeDirectory()) -> String {
+        if let gitRoot { return (gitRoot as NSString).lastPathComponent + workingDirectory.dropFirst(gitRoot.count) }
+        switch workingDirectory {
+        case home: return "~"
+        case "/", "": return ""
+        default: return (workingDirectory as NSString).lastPathComponent
         }
-        if folder == home { folder = "~" }
-        if folder == "/" { folder = "" }
-        let origin = isAgentSession
-            ? (isDetached ? "detached" : "terminal \(tty)")
-            : launchedBy.map { "started by \($0)" } ?? (tty == "??" ? "" : "terminal \(tty)")
-        return [folder, origin].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var status: Status {
@@ -143,6 +157,7 @@ enum ProcessScanner {
         let described = { (row: ProcessRow) -> ProcessRow in
             var row = row
             row.workingDirectory = workingDirectory(of: row.pid)
+            row.gitRoot = gitRoot(of: row.workingDirectory)
             row.descendants = descendants(of: row.pid, children: children)
             row.ports = Set(row.tree.flatMap { listening[$0] ?? [] }).sorted()
             if let shell = parent(row), shell.isShell, let agent = parent(shell), agent.isAgentSession { row.launchedBy = agent.title }
@@ -205,10 +220,14 @@ enum ProcessScanner {
         })
     }
 
-    private static func run(_ tool: String, _ arguments: [String], okStatuses: Set<Int32> = [0]) throws -> String {
+    /// Apps started by launchd get a bare PATH; tools like `colima` call others from Homebrew.
+    static let homebrewPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    static func run(_ tool: String, _ arguments: [String], okStatuses: Set<Int32> = [0]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(["PATH": homebrewPath]) { _, homebrew in homebrew }
         let pipe = Pipe()
         process.standardOutput = pipe
         try process.run()
@@ -222,6 +241,59 @@ enum ProcessScanner {
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
         return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
+
+    /// `.git` is a folder in a clone and a file in a worktree or submodule; both count.
+    static func gitRoot(of folder: String) -> String? {
+        guard !folder.isEmpty else { return nil }
+        var url = URL(fileURLWithPath: folder)
+        while url.path != "/" {
+            if FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path) { return url.path }
+            url.deleteLastPathComponent()
+        }
+        return nil
+    }
+
+    static func parentPid(of pid: Int32) -> Int32? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Int32(info.pbi_ppid)
+    }
+
+    /// The environment a process started with. macOS hides it for Apple's own binaries, not for `claude` or `ssh`.
+    static func environment(of pid: Int32) -> [String: String] {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [:] }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return [:] }
+        return environment(fromProcessArguments: Array(buffer.prefix(size)))
+    }
+
+    /// `KERN_PROCARGS2` layout: argc, the executable path, padding, then argc arguments and the
+    /// `KEY=value` entries, each ending with a NUL. Arguments can be empty, so they are counted, not skipped.
+    static func environment(fromProcessArguments buffer: [UInt8]) -> [String: String] {
+        let size = buffer.count
+        guard size > 4 else { return [:] }
+        var argumentsLeft = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        var index = 4
+        while index < size, buffer[index] != 0 { index += 1 }
+        while index < size, buffer[index] == 0 { index += 1 }
+        var environment: [String: String] = [:]
+        var start = index
+        for end in index..<size where buffer[end] == 0 {
+            let entry = String(decoding: buffer[start..<end], as: UTF8.self)
+            start = end + 1
+            if argumentsLeft > 0 {
+                argumentsLeft -= 1
+            } else if let equals = entry.firstIndex(of: "=") {
+                environment[String(entry[..<equals])] = String(entry[entry.index(after: equals)...])
+            } else {
+                break
+            }
+        }
+        return environment
     }
 
     static func workingDirectory(of pid: Int32) -> String {

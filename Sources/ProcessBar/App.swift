@@ -22,15 +22,88 @@ final class ProcessModel: ObservableObject {
     @Published private(set) var orphans: [ProcessRow] = []
     @Published var message: String?
     @Published private(set) var scanError: String?
+    @Published private(set) var containers: [Container] = []
+    @Published private(set) var engine: Engine = Docker.docker == nil ? .missing : .stopped
+    /// Docker is only asked while someone looks: a `docker ps` costs ~250 ms.
+    var panelOpen = false
     private var timer: Timer?
     private var refreshPending = false
     private var scanning = false
+    private var dockerScanning = false
+
+    enum Engine { case running, stopped, switching, missing }
 
     init() {
         launchAtLoginOnFirstRun()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                self?.refresh()
+                if self?.panelOpen == true { self?.refreshDocker() }
+            }
+        }
+    }
+
+    func refreshDocker() {
+        guard !dockerScanning, engine != .switching, engine != .missing else { return }
+        dockerScanning = true
+        Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { Result { try Docker.containers() } }.value
+            self?.showDocker(result)
+        }
+    }
+
+    private func showDocker(_ result: Result<[Container], any Error>) {
+        dockerScanning = false
+        guard engine != .switching else { return }
+        switch result {
+        case .success(let found):
+            containers = found.filter(\.isRunning) + found.filter { !$0.isRunning }
+            engine = .running
+        case .failure:
+            containers = []
+            engine = .stopped
+        }
+    }
+
+    func setColima(running: Bool) {
+        engine = .switching
+        Task { [weak self] in
+            let result = await Task.detached { Result { try Docker.setColima(running: running) } }.value
+            if case .failure(let error) = result { self?.message = "Colima: \(error)" }
+            self?.engine = .stopped
+            self?.refreshDocker()
+        }
+    }
+
+    /// `start`, `stop` or `restart`; `docker stop` waits up to 10 s for the container.
+    func perform(_ command: String, on container: Container) {
+        Task { [weak self] in
+            let result = await Task.detached { Result { try Docker.perform(command, on: container) } }.value
+            if case .failure(let error) = result { self?.message = "\(container.name): \(error)" }
+            self?.refreshDocker()
+        }
+    }
+
+    /// Logs or a shell of a container, in a new terminal.
+    func openInTerminal(_ arguments: [String], of container: Container, title: String) {
+        guard let docker = Docker.docker else { return }
+        Task { [weak self] in
+            let result = await Task.detached { Result { try TerminalWindow.open([docker] + arguments, title: title) } }.value
+            switch result {
+            case .success(let app): TerminalWindow.activate(app)
+            case .failure(let error): self?.message = "\(container.name): \(error)"
+            }
+        }
+    }
+
+    func reveal(_ row: ProcessRow) {
+        Task { [weak self] in
+            let result = await Task.detached { Result { try TerminalWindow.focus(pid: row.pid) } }.value
+            switch result {
+            case .success(let app): TerminalWindow.activate(app)
+            case .failure: self?.message = "No terminal window for \(row.title)"
+            }
         }
     }
 
@@ -142,6 +215,6 @@ final class ProcessModel: ObservableObject {
     }
 }
 
-private func quoted(_ text: String) -> String {
+func quoted(_ text: String) -> String {
     "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
