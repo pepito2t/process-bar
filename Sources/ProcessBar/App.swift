@@ -94,6 +94,12 @@ final class ProcessModel: ObservableObject {
         UserDefaults.standard.set(commit, forKey: key)
     }
 
+    func panelOpened() {
+        panelOpen = true
+        refresh()
+        refreshDocker()
+    }
+
     func panelClosed() {
         panelOpen = false
         if case .updated = update { update = nil }
