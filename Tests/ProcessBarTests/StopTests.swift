@@ -79,3 +79,39 @@ import Testing
     #expect(!log.contains("block:3"))
     #expect(throws: TerminalWindow.RevealError.self) { try TerminalWindow.focusRexBlock(holding: [5], cli: cli.path) }
 }
+
+@Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux")))
+func switchesTheTmuxClientToThePaneHoldingTheProcess() throws {
+    let tmux = "/opt/homebrew/bin/tmux"
+    // tmux sockets must fit in 104 bytes, which the usual temporary folder does not leave room for.
+    let folder = "/tmp/pb-tmux-\(getpid())"
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    setenv("TMUX_TMPDIR", folder, 1)
+    let attached = Process()
+    defer {
+        _ = try? ProcessScanner.run(tmux, ["kill-server"])
+        attached.terminate()
+        unsetenv("TMUX_TMPDIR")
+        try? FileManager.default.removeItem(atPath: folder)
+    }
+    _ = try ProcessScanner.run(tmux, ["new-session", "-d", "-s", "a", "sleep 300"])
+    _ = try ProcessScanner.run(tmux, ["new-window", "-t", "a", "sleep 300"])
+    _ = try ProcessScanner.run(tmux, ["new-session", "-d", "-s", "b", "sleep 300"])
+    attached.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+    attached.arguments = ["-q", "/dev/null", tmux, "attach", "-t", "b"]
+    attached.standardInput = FileHandle.nullDevice
+    attached.standardOutput = FileHandle.nullDevice
+    try attached.run()
+    var client = ""
+    for _ in 0..<50 where client.isEmpty {
+        usleep(100_000)
+        client = try ProcessScanner.run(tmux, ["list-clients", "-F", "#{client_pid}"]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let pane = try #require(Int32(ProcessScanner.run(tmux, ["list-panes", "-t", "a:0", "-F", "#{pane_pid}"]).trimmingCharacters(in: .whitespacesAndNewlines)))
+
+    let pid = try TerminalWindow.focusTmuxPane(holding: [999, pane], cli: tmux)
+
+    #expect(String(pid) == client)
+    #expect(try ProcessScanner.run(tmux, ["list-clients", "-F", "#{session_name}:#{window_index}"]) == "a:0\n")
+    #expect(throws: TerminalWindow.RevealError.self) { try TerminalWindow.focusTmuxPane(holding: [5], cli: tmux) }
+}

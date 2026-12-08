@@ -5,7 +5,7 @@ enum TerminalWindow {
     enum App: Sendable { case bundle(String), process(Int32) }
     enum RevealError: Error { case noTerminal }
 
-    /// The terminal is found by walking up the process's parents. Rex, Terminal, iTerm2 and WezTerm
+    /// The terminal is found by walking up the process's parents. tmux, Rex, Terminal, iTerm2 and WezTerm
     /// select the exact tab; any other terminal app (Ghostty, kitty, Warp, an editor…) raises its window
     /// whose title holds `folder`, which needs the Accessibility permission.
     static func focus(pid: Int32, folder: String) throws -> App {
@@ -13,6 +13,10 @@ enum TerminalWindow {
         let hosts = chain.map { (pid: $0, path: ProcessScanner.executablePath(of: $0)) }
         // A background command has no terminal of its own; the shell or agent that started it does.
         let device = chain.lazy.compactMap(ProcessScanner.terminalDevice(of:)).first
+        // Inside tmux the chain ends at the tmux server, a daemon; the client attached to it runs in the terminal.
+        if let server = hosts.last, (server.path as NSString).lastPathComponent == "tmux" {
+            return try focus(pid: focusTmuxPane(holding: Set(chain), cli: server.path), folder: folder)
+        }
         if let server = hosts.first(where: { $0.path.contains("com.superlogical.rex") }) {
             try focusRexBlock(holding: Set(chain), cli: server.path)
             return .bundle("com.superlogical.rex")
@@ -90,6 +94,23 @@ enum TerminalWindow {
             }
         }
         throw RevealError.noTerminal
+    }
+
+    /// Switches a tmux client to the pane holding the process and returns that client's pid.
+    /// shortcut: only the default socket, a server started with `-L`/`-S` is not found; read its arguments if someone needs it.
+    static func focusTmuxPane(holding chain: Set<Int32>, cli: String) throws -> Int32 {
+        func list(_ arguments: [String]) throws -> [[String]] {
+            try ProcessScanner.run(cli, arguments).split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { $0.count == 3 }
+        }
+        guard let pane = try list(["list-panes", "-a", "-F", "#{pane_pid} #{session_id} #{pane_id}"])
+            .first(where: { Int32($0[0]).map(chain.contains) == true }) else { throw RevealError.noTerminal }
+        let clients = try list(["list-clients", "-F", "#{client_pid} #{session_id} #{client_tty}"])
+        // A client already on that session moves; the others stay where they are.
+        guard let client = clients.first(where: { $0[1] == pane[1] }) ?? clients.first, let pid = Int32(client[0]) else {
+            throw RevealError.noTerminal
+        }
+        _ = try ProcessScanner.run(cli, ["switch-client", "-c", client[2], "-t", pane[2]])
+        return pid
     }
 
     private static func focusWezTermPane(_ device: String, cli: String) throws {

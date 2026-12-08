@@ -34,6 +34,9 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try !orphan("71677 1 18-00:00:00 0.0 100 ?? thomas S /usr/bin/ssh-agent -l"))
     #expect(try !orphan("19447 1 29:37 0.0 100 ?? thomas S caffeinate -is -w 56205 -t 1800"))
     #expect(try orphan("19448 1 29:37 0.0 100 ?? thomas S caffeinate -i"))
+    var tmux = try row("41977 1 01:00 0.0 100 ?? thomas Ss tmux new-session -d -s a")
+    tmux.executablePath = "/opt/homebrew/Cellar/tmux/3.8/bin/tmux"
+    #expect(!ProcessScanner.isOrphan(tmux, user: "thomas", launchdJobs: []))
 }
 
 @Test func recognisesClaudeSessions() throws {

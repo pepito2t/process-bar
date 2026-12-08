@@ -122,7 +122,7 @@ enum ProcessScanner {
     /// what is left behind when a terminal, a test run or an agent session dies without cleaning up.
     static let keptPatterns = [
         "/System/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/", "/CoreServices/", ".appex/",
-        "limactl", "ssh: ",
+        "limactl", "ssh: ", "/bin/tmux",
     ]
     static let leftoverAppPatterns = ["ms-playwright", "Chrome for Testing"]
 
