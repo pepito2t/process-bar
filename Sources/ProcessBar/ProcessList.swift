@@ -5,6 +5,7 @@ struct ProcessList: View {
     @ObservedObject var model: ProcessModel
     @State private var armedStop: Int32?
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @AppStorage("dockerExpanded") private var dockerExpanded = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,6 +23,7 @@ struct ProcessList: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 Divider()
             }
+            dockerSection
             ForEach([model.scanError, model.message].compactMap { $0 }, id: \.self) { problem in
                 Text(problem).font(.system(size: 10.5)).foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -31,7 +33,12 @@ struct ProcessList: View {
         }
         .frame(width: 300)
         .background(GeometryReader { RoundedWindow(radius: 12, contentHeight: $0.size.height) })
-        .onAppear(perform: model.refresh)
+        .onAppear {
+            model.panelOpen = true
+            model.refresh()
+            model.refreshDocker()
+        }
+        .onDisappear { model.panelOpen = false }
     }
 
     @ViewBuilder
@@ -41,12 +48,7 @@ struct ProcessList: View {
     ) -> some View {
         if !rows.isEmpty {
             HStack(spacing: 6) {
-                Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
-                Text("\(rows.count)")
-                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(alert ? Color.red : Color.secondary)
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(alert ? Color.red.opacity(0.1) : Color.primary.opacity(0.08)))
+                header(title, count: rows.count, alert: alert)
                 Spacer()
                 if alert {
                     Button("Stop all") { rows.forEach { model.stop($0) } }
@@ -62,6 +64,122 @@ struct ProcessList: View {
         }
     }
 
+    private func header(_ title: String, count: Int, alert: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
+            Text(String(count))
+                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(alert ? Color.red : Color.secondary)
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 4).fill(alert ? Color.red.opacity(0.1) : Color.primary.opacity(0.08)))
+        }
+    }
+
+    @ViewBuilder
+    private var dockerSection: some View {
+        if model.engine != .missing {
+            Button {
+                dockerExpanded.toggle()
+                if dockerExpanded { model.refreshDocker() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(dockerExpanded ? 90 : 0))
+                    header("Docker", count: model.containers.filter(\.isRunning).count)
+                    Spacer()
+                    switch model.engine {
+                    case .stopped: Text("Colima stopped").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    case .switching: ProgressView().controlSize(.mini)
+                    case .running, .missing: EmptyView()
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(EdgeInsets(top: 10, leading: 12, bottom: dockerExpanded && !model.containers.isEmpty ? 3 : 10, trailing: 12))
+            if dockerExpanded {
+                ForEach(model.containers) { container in
+                    if container.id != model.containers.first?.id { Divider().padding(.horizontal, 12).opacity(0.6) }
+                    containerLine(container)
+                }
+            }
+            Divider()
+        }
+    }
+
+    private func containerLine(_ container: Container) -> some View {
+        HStack(spacing: 9) {
+            Circle().fill(container.isRunning ? Color.green : Color.secondary.opacity(0.35)).frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(container.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(container.image + " · " + container.status).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    portLinks(container.ports)
+                }
+            }
+            HStack(spacing: 0) {
+                if container.isRunning {
+                    IconButton(symbol: "arrow.clockwise", help: "Restart", hover: .blue) { model.perform("restart", on: container) }
+                    IconButton(symbol: "stop.fill", help: "Stop", hover: .red) { model.perform("stop", on: container) }
+                } else {
+                    IconButton(symbol: "play.fill", help: "Start", hover: .green) { model.perform("start", on: container) }
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .contextMenu { containerMenu(container) }
+    }
+
+    @ViewBuilder
+    private func containerMenu(_ container: Container) -> some View {
+        ForEach(container.ports, id: \.self) { port in
+            Button("Open localhost:" + String(port)) { NSWorkspace.shared.open(URL(string: "http://localhost:\(port)")!) }
+        }
+        if !container.ports.isEmpty { Divider() }
+        if container.isRunning {
+            Button("Restart") { model.perform("restart", on: container) }
+            Button("Stop") { model.perform("stop", on: container) }
+        } else {
+            Button("Start") { model.perform("start", on: container) }
+        }
+        Divider()
+        Button("Show Logs") {
+            model.openInTerminal(["logs", "--follow", "--tail", "200", container.id], of: container, title: "logs " + container.name)
+        }
+        if container.isRunning {
+            Button("Open Shell") {
+                model.openInTerminal(["exec", "-it", container.id, "sh"], of: container, title: "shell " + container.name)
+            }
+        }
+        Divider()
+        Button("Copy Name") { copy(container.name) }
+        Button("Copy ID") { copy(container.id) }
+        if !container.isRunning {
+            Divider()
+            Button("Remove", role: .destructive) { model.perform("rm", on: container) }
+        }
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func portLinks(_ ports: [Int]) -> some View {
+        HStack(spacing: 6) {
+            ForEach(ports, id: \.self) { port in
+                // `String(port)`: interpolating into the title would localise it to `:5'173`.
+                Link(":" + String(port), destination: URL(string: "http://localhost:\(port)")!)
+                    .font(.system(size: 10, design: .monospaced))
+                    .help("Open http://localhost:\(port)")
+            }
+        }
+    }
+
     private func line(_ row: ProcessRow, showsStatus: Bool = false, stop: @escaping () -> Void) -> some View {
         HStack(spacing: 9) {
             Circle().fill(showsStatus ? color(row.status) : .clear).frame(width: 7, height: 7)
@@ -71,22 +189,19 @@ struct ProcessList: View {
                     Spacer()
                     Text(row.ageSeconds.shortDuration).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(.secondary)
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    if row.gitRoot != nil {
+                        Image(systemName: "arrow.triangle.branch").font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary).help("Git repository")
+                    }
                     Text(row.summary()).font(.system(size: 10.5)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 0)
-                    if !row.isAgentSession {
-                        HStack(spacing: 6) {
-                            ForEach(row.ports, id: \.self) { port in
-                                // `String(port)`: interpolating into the title would localise it to `:5'173`.
-                                Link(":" + String(port), destination: URL(string: "http://localhost:\(port)")!)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .help("Open http://localhost:\(port)")
-                            }
-                        }
-                    }
+                    Spacer(minLength: 4)
+                    if !row.isAgentSession { portLinks(row.ports) }
                 }
             }
+            .contentShape(Rectangle())
+            .onTapGesture { if hasWindow(row) { model.reveal(row) } }
             HStack(spacing: 0) {
                 if row.status == .stopped {
                     IconButton(symbol: "play.fill", help: "Resume", hover: .green) { model.resume(row) }
@@ -115,11 +230,31 @@ struct ProcessList: View {
                 .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
             Spacer()
             HStack(spacing: 2) {
+                if Docker.colima != nil { colimaButton }
                 IconButton(symbol: "arrow.clockwise", help: "Refresh", hover: .primary, size: 22, action: model.refresh)
                 IconButton(symbol: "power", help: "Quit", hover: .primary, size: 22) { NSApplication.shared.terminate(nil) }
             }
         }
         .padding(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
+    }
+
+    @ViewBuilder
+    private var colimaButton: some View {
+        switch model.engine {
+        case .running:
+            IconButton(symbol: "shippingbox.fill", help: "Stop Colima", hover: .red, size: 22) { model.setColima(running: false) }
+        case .stopped:
+            IconButton(symbol: "shippingbox", help: "Start Colima", hover: .green, size: 22) { model.setColima(running: true) }
+        case .switching:
+            ProgressView().controlSize(.mini).frame(width: 22, height: 22)
+        case .missing:
+            EmptyView()
+        }
+    }
+
+    /// Processes with a terminal, or run by an agent from one, can bring that terminal back.
+    private func hasWindow(_ row: ProcessRow) -> Bool {
+        row.tty != "??" || row.launchedBy != nil
     }
 
     /// Confirmed by a second click in place: a modal dialog closes the MenuBarExtra panel under it.

@@ -48,18 +48,55 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try row("1 2 01:00 0.0 0 ?? thomas Z node").status == .stopped)
 }
 
-@Test func summarySaysWhereAndWho() throws {
+@Test func summaryNamesTheProject() throws {
     var vite = try row("56020 1 02-20:05:35 0.0 3392 ?? thomas S npm exec vite --port 5173 --strictPort")
-    vite.workingDirectory = "/Users/t/Developer/MasterJAM/web"
-    #expect(vite.summary(home: "/Users/t") == "MasterJAM/web")
+    vite.workingDirectory = "/Users/t/Developer/TMBK/folio/frontend"
+    vite.gitRoot = "/Users/t/Developer/TMBK/folio"
+    #expect(vite.summary(home: "/Users/t") == "folio/frontend")
     var session = try row("65038 64954 20:26:59 18.1 473520 ttys002 thomas S+ claude")
-    session.workingDirectory = "/Users/t/Developer/MasterJAM"
-    #expect(session.summary(home: "/Users/t") == "MasterJAM · terminal ttys002")
+    session.workingDirectory = "/Users/t/Developer/process-bar"
+    session.gitRoot = session.workingDirectory
+    #expect(session.summary(home: "/Users/t") == "process-bar")
     var server = try row("36590 36588 01:00 0.0 1 ?? thomas S node /x/bin/pnpm dev")
-    server.workingDirectory = "/Users/t/Developer/TMBK/folio"
+    server.workingDirectory = "/Users/t/Downloads/scratch"
     server.launchedBy = "Codex"
-    #expect(server.summary(home: "/Users/t") == "TMBK/folio · started by Codex")
-    #expect(try row("22125 21861 01:00 0.0 1 ttys002 thomas S+ ssh cyclops@hepaistos").summary(home: "/Users/t") == "terminal ttys002")
+    #expect(server.summary(home: "/Users/t") == "scratch · started by Codex")
+    var ssh = try row("22125 21861 01:00 0.0 1 ttys002 thomas S+ ssh cyclops@hepaistos")
+    ssh.workingDirectory = "/Users/t"
+    #expect(ssh.summary(home: "/Users/t") == "~")
+}
+
+@Test func findsTheEnclosingRepository() throws {
+    let repository = FileManager.default.temporaryDirectory.appendingPathComponent("process-bar-\(getpid())")
+    let nested = repository.appendingPathComponent("frontend/src")
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: repository.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: repository) }
+    #expect(ProcessScanner.gitRoot(of: nested.path) == repository.path)
+    #expect(ProcessScanner.gitRoot(of: "/usr/bin") == nil)
+    #expect(ProcessScanner.gitRoot(of: "") == nil)
+}
+
+@Test func parsesAProcessEnvironment() {
+    let argc: [UInt8] = [3, 0, 0, 0]
+    let strings = ["/usr/bin/ssh", "", "", "ssh", "", "host", "REX_BLOCK=block:test", "REX_BIN_DIR=/a b/rex", "EMPTY=", "", "junk=after"]
+    let buffer = argc + strings.flatMap { Array($0.utf8) + [0] }
+    #expect(ProcessScanner.environment(fromProcessArguments: buffer) == [
+        "REX_BLOCK": "block:test", "REX_BIN_DIR": "/a b/rex", "EMPTY": "",
+    ])
+    #expect(ProcessScanner.environment(fromProcessArguments: [1, 0]).isEmpty)
+    #expect(ProcessScanner.parentPid(of: getpid()) == getppid())
+}
+
+@Test func parsesDockerContainers() throws {
+    let output = #"""
+    {"ID":"ced60201a9c6","Image":"greenmail/standalone:2.1.4","Names":"orbit-greenmail","Ports":"0.0.0.0:3025->3025/tcp, [::]:3025->3025/tcp, 3110/tcp, 0.0.0.0:3143->3143/tcp","State":"running","Status":"Up 4 hours"}
+    {"ID":"7ace088d810b","Image":"postgres:16","Names":"in-vent-db-1","Ports":"","State":"exited","Status":"Exited (0) 2 hours ago"}
+    """#
+    let containers = try Docker.parse(output)
+    #expect(containers.map(\.name) == ["orbit-greenmail", "in-vent-db-1"])
+    #expect(containers[0].isRunning && containers[0].ports == [3025, 3143])
+    #expect(!containers[1].isRunning && containers[1].ports.isEmpty)
 }
 
 @Test func namesSayWhatRuns() throws {
@@ -69,6 +106,9 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try row("1 1 01:00 0.0 1 ?? t S npm exec vite --port 5173").name == "npm exec vite")
     #expect(try row("1 1 01:00 0.0 1 ?? t S /usr/bin/python3 -u manage.py runserver").name == "manage")
     #expect(try row("1 1 01:00 0.0 1 ?? t S env PORT=3000 NODE_ENV=dev node server.js").name == "server")
+    #expect(try row("1 1 01:00 0.0 1 ttys002 t S+ ssh cyclops@hepaistos").name == "ssh cyclops@hepaistos")
+    #expect(try row("1 1 01:00 0.0 1 ttys002 t S+ ssh -p 2222 -i /k/id -L 8080:localhost:80 prod-2 uptime").name == "ssh prod-2")
+    #expect(try row("1 1 01:00 0.0 1 ttys002 t S+ ssh -v").name == "ssh")
     #expect(try row("1 1 01:00 0.0 1 ttys001 t S+ claude --continue").title == "Claude Code")
     #expect(try row("1 1 01:00 0.0 1 ttys001 t S+ /opt/homebrew/bin/codex").isAgentSession)
 }
