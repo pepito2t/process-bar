@@ -81,6 +81,12 @@ Both can be changed later in System Settings → Privacy & Security.
 
 Docker and Colima are optional. The app looks for `docker` and `colima` in `/opt/homebrew/bin` and `/usr/local/bin`.
 
+### Updates
+
+The app updates itself. At launch and every 6 hours it fetches `main` in the folder you installed from. When there is something new, it pulls, builds in the background and reinstalls itself as soon as the panel is closed. The output of the last update is in `~/Library/Logs/ProcessBar-update.log`.
+
+A clone that is on another branch, or has local changes or commits, is left alone. To update it by hand: `git pull && ./install.sh`.
+
 ### Uninstall
 
 1. Untick **Launch at login** in the panel.
@@ -122,3 +128,4 @@ swift test           # tests; the tmux test runs when tmux is installed
 | `Sources/ProcessBar/Docker.swift` | Containers, Compose and Colima |
 | `Sources/ProcessBar/ClaudeSubagents.swift` | Claude Code session status and sub-agents |
 | `Sources/ProcessBar/MenuBarIcon.swift` | The menu bar icon |
+| `Sources/ProcessBar/Updater.swift` | Self-update from the clone's `main` |

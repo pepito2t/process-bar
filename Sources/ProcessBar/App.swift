@@ -33,6 +33,9 @@ final class ProcessModel: ObservableObject {
     private var refreshPending = false
     private var scanning = false
     private var dockerScanning = false
+    /// A built update, installed once the panel is closed so it does not vanish under the pointer.
+    private var builtUpdate: String?
+    private var updating = false
 
     enum Engine { case running, stopped, switching, missing }
 
@@ -43,7 +46,41 @@ final class ProcessModel: ObservableObject {
             Task { @MainActor in
                 self?.refresh()
                 if self?.panelOpen == true { self?.refreshDocker() }
+                self?.reinstallIfClosed()
             }
+        }
+        checkForUpdate()
+        Timer.scheduledTimer(withTimeInterval: Updater.checkEvery, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkForUpdate() }
+        }
+    }
+
+    func checkForUpdate() {
+        guard let installed = Updater.installed, !updating, builtUpdate == nil else { return }
+        updating = true
+        Task { [weak self] in
+            let result = await Task.detached(priority: .background) {
+                Result { () -> Bool in
+                    guard try Updater.newerCommit(in: installed.source, than: installed.commit) != nil else { return false }
+                    try Updater.build(installed.source)
+                    return true
+                }
+            }.value
+            self?.updating = false
+            switch result {
+            case .success(let built): if built { self?.builtUpdate = installed.source }
+            case .failure(let error): self?.message = "Update failed: \(error)"
+            }
+        }
+    }
+
+    private func reinstallIfClosed() {
+        guard let source = builtUpdate, !panelOpen else { return }
+        builtUpdate = nil
+        do {
+            try Updater.reinstall(from: source)
+        } catch {
+            message = "Update failed: \(error)"
         }
     }
 
