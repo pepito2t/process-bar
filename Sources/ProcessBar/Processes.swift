@@ -16,7 +16,8 @@ struct ProcessRow: Identifiable, Sendable {
     var workingDirectory = ""
     var ports: [Int] = []
     var descendants: [Int32] = []
-    var launchedByClaude = false
+    /// The agent whose shell started this command (`Claude Code`, `Codex`…), nil for a person's terminal.
+    var launchedBy: String?
 
     var id: Int32 { pid }
     var tree: [Int32] { [pid] + descendants }
@@ -38,10 +39,10 @@ struct ProcessRow: Identifiable, Sendable {
         return ([program] + shown).joined(separator: " ")
     }
 
-    var title: String {
-        isClaudeSession ? "Claude" : name
-    }
+    var title: String { Self.agentLabels[name] ?? name }
 
+    /// Coding agents found by their binary; adding one is one entry, no other setting.
+    static let agentLabels = ["claude": "Claude Code", "codex": "Codex", "opencode": "opencode"]
     static let interpreters: Set = ["node", "python", "python3", "ruby", "deno", "env"]
     static let packageManagers: Set = ["npm", "pnpm", "yarn", "npx", "bun", "bunx", "uv"]
 
@@ -53,15 +54,14 @@ struct ProcessRow: Identifiable, Sendable {
 
     private var firstWord: String { command.split(separator: " ").first.map(String.init) ?? command }
 
-    var isClaudeSession: Bool { name == "claude" }
+    var isAgentSession: Bool { Self.agentLabels[name] != nil }
     var isDetached: Bool { tty == "??" || parentPid == 1 }
 
     var isShell: Bool {
         ["zsh", "bash", "fish", "sh"].contains(String((firstWord as NSString).lastPathComponent.drop { $0 == "-" }))
     }
-    var isClaudeShell: Bool { isShell && command.contains("/.claude/shell-snapshots/") }
-    /// A shell a person types into, or Claude's Bash tool; not the `sh -c` a script spawns.
-    var isUserShell: Bool { isShell && (isClaudeShell || !command.split(separator: " ").contains("-c")) }
+    /// A shell a person types into; not the `sh -c` a script spawns.
+    var isInteractiveShell: Bool { isShell && !command.split(separator: " ").contains("-c") }
 
     /// Where it runs and who started it.
     func summary(home: String = NSHomeDirectory()) -> String {
@@ -72,9 +72,9 @@ struct ProcessRow: Identifiable, Sendable {
         }
         if folder == home { folder = "~" }
         if folder == "/" { folder = "" }
-        let origin = isClaudeSession
-            ? (isDetached ? "détachée" : "terminal \(tty)")
-            : launchedByClaude ? "lancé par Claude" : tty == "??" ? "" : "terminal \(tty)"
+        let origin = isAgentSession
+            ? (isDetached ? "detached" : "terminal \(tty)")
+            : launchedBy.map { "started by \($0)" } ?? (tty == "??" ? "" : "terminal \(tty)")
         return [folder, origin].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -84,6 +84,14 @@ struct ProcessRow: Identifiable, Sendable {
     }
 
     enum Status { case active, waiting, stopped }
+}
+
+struct Scan: Sendable {
+    var agents: [ProcessRow]
+    var commands: [ProcessRow]
+    var orphans: [ProcessRow]
+    /// Something went wrong that left the lists usable.
+    var problem: String?
 }
 
 enum ProcessScanner {
@@ -97,17 +105,59 @@ enum ProcessScanner {
 
     /// `launchdJobs`: PIDs of the user's launchd agents (brew services, ssh-agent…), which have launchd as parent on purpose.
     static func isOrphan(_ row: ProcessRow, user: String, launchdJobs: Set<Int32>) -> Bool {
-        guard row.parentPid == 1, row.user == user, !row.isClaudeSession, !launchdJobs.contains(row.pid) else { return false }
+        guard row.parentPid == 1, row.user == user, !row.isAgentSession, !launchdJobs.contains(row.pid) else { return false }
         let identity = row.executablePath + " " + row.command
         if leftoverAppPatterns.contains(where: identity.contains) { return true }
         if identity.contains(".app/Contents/") { return false }
         return !keptPatterns.contains(where: identity.contains)
     }
 
-    /// What a person or Claude started from a shell: a dev server, an `ssh`, an editor…
-    static func isCommand(_ row: ProcessRow, parent: ProcessRow?, user: String) -> Bool {
-        guard row.user == user, !row.isShell, !row.isClaudeSession, let parent else { return false }
-        return parent.isUserShell
+    /// What a person typed in a terminal, or an agent ran through its shell tool: a dev server, an `ssh`, an editor…
+    static func isCommand(_ row: ProcessRow, parent: ProcessRow?, grandparent: ProcessRow?, user: String) -> Bool {
+        guard row.user == user, !row.isShell, !row.isAgentSession, let parent else { return false }
+        return parent.isInteractiveShell || (parent.isShell && grandparent?.isAgentSession == true)
+    }
+
+    /// One pass over the machine: what the panel and the menu bar icon show.
+    static func scan(user: String) -> Result<Scan, any Error> {
+        let rows: [ProcessRow]
+        let launchdJobs: Set<Int32>
+        do {
+            rows = try snapshot()
+            launchdJobs = try launchdJobPids()
+        } catch {
+            return .failure(error)
+        }
+        // Ports only decorate the rows: without them the lists are still right.
+        var problem: String?
+        let listening: [Int32: Set<Int>]
+        do {
+            listening = try listeningPorts(user: user)
+        } catch {
+            listening = [:]
+            problem = "Ports unavailable: \(error)"
+        }
+        let byPid = Dictionary(rows.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        let children = Dictionary(grouping: rows, by: \.parentPid)
+        let parent = { (row: ProcessRow) in byPid[row.parentPid] }
+        let described = { (row: ProcessRow) -> ProcessRow in
+            var row = row
+            row.workingDirectory = workingDirectory(of: row.pid)
+            row.descendants = descendants(of: row.pid, children: children)
+            row.ports = Set(row.tree.flatMap { listening[$0] ?? [] }).sorted()
+            if let shell = parent(row), shell.isShell, let agent = parent(shell), agent.isAgentSession { row.launchedBy = agent.title }
+            return row
+        }
+        let oldestFirst = { (rows: [ProcessRow]) in rows.map(described).sorted { $0.ageSeconds > $1.ageSeconds } }
+        return .success(Scan(
+            agents: oldestFirst(rows.filter(\.isAgentSession)),
+            // A quick `ls`, `grep` or build step would flicker in and out at every scan.
+            commands: oldestFirst(rows.filter {
+                $0.ageSeconds >= 10 && isCommand($0, parent: parent($0), grandparent: parent($0).flatMap(parent), user: user)
+            }),
+            orphans: oldestFirst(rows.filter { isOrphan($0, user: user, launchdJobs: launchdJobs) }),
+            problem: problem
+        ))
     }
 
     /// Everything a process started, at any depth: `pnpm dev` itself listens on nothing, its `vite` child does.
@@ -205,9 +255,11 @@ enum ProcessScanner {
 extension Int {
     var shortDuration: String {
         switch self {
-        case ..<3_600: "\(self / 60) min"
-        case ..<86_400: "\(self / 3_600) h"
-        default: "\(self / 86_400) j"
+        case ..<60: "<1m"
+        case ..<3_600: "\(self / 60)m"
+        case ..<86_400 where self % 3_600 < 60: "\(self / 3_600)h"
+        case ..<86_400: "\(self / 3_600)h " + String(format: "%02dm", self % 3_600 / 60)
+        default: "\(self / 86_400)d"
         }
     }
 }

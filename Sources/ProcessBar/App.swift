@@ -9,12 +9,7 @@ struct ProcessBarApp: App {
         MenuBarExtra {
             ProcessList(model: model)
         } label: {
-            if model.orphans.isEmpty {
-                Image(systemName: "waveform.path.ecg")
-            } else {
-                Label("\(model.orphans.count)", systemImage: "waveform.path.ecg.rectangle.fill")
-                    .labelStyle(.titleAndIcon)
-            }
+            Image(nsImage: MenuBarIcon.image(orphans: model.orphans.count))
         }
         .menuBarExtraStyle(.window)
     }
@@ -22,64 +17,57 @@ struct ProcessBarApp: App {
 
 @MainActor
 final class ProcessModel: ObservableObject {
-    @Published private(set) var sessions: [ProcessRow] = []
+    @Published private(set) var agents: [ProcessRow] = []
     @Published private(set) var commands: [ProcessRow] = []
     @Published private(set) var orphans: [ProcessRow] = []
     @Published var message: String?
     @Published private(set) var scanError: String?
     private var timer: Timer?
     private var refreshPending = false
+    private var scanning = false
 
     init() {
-        launchAtLogin()
+        launchAtLoginOnFirstRun()
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
 
+    /// The scan takes ~150 ms of `ps` and `lsof`, so it runs off the main thread to keep the panel smooth.
     func refresh() {
-        let rows: [ProcessRow]
-        let launchdJobs: Set<Int32>
-        do {
-            rows = try ProcessScanner.snapshot()
-            launchdJobs = try ProcessScanner.launchdJobPids()
-            scanError = nil
-        } catch {
-            scanError = "Lecture des processus impossible : \(error)"
-            return
+        guard !scanning else { return }
+        scanning = true
+        let user = NSUserName()
+        Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { ProcessScanner.scan(user: user) }.value
+            self?.show(result)
         }
-        // Ports only decorate the rows: without them the list is still right.
-        let listening: [Int32: Set<Int>]
-        do {
-            listening = try ProcessScanner.listeningPorts(user: NSUserName())
-        } catch {
-            listening = [:]
-            scanError = "Ports illisibles : \(error)"
-        }
-        let byPid = Dictionary(rows.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        let children = Dictionary(grouping: rows, by: \.parentPid)
-        let described = { (row: ProcessRow) -> ProcessRow in
-            var row = row
-            row.workingDirectory = ProcessScanner.workingDirectory(of: row.pid)
-            row.descendants = ProcessScanner.descendants(of: row.pid, children: children)
-            row.ports = Set(([row.pid] + row.descendants).flatMap { listening[$0] ?? [] }).sorted()
-            row.launchedByClaude = byPid[row.parentPid]?.isClaudeShell ?? false
-            return row
-        }
-        let oldestFirst = { (rows: [ProcessRow]) in rows.map(described).sorted { $0.ageSeconds > $1.ageSeconds } }
-        sessions = oldestFirst(rows.filter(\.isClaudeSession))
-        commands = oldestFirst(rows.filter { ProcessScanner.isCommand($0, parent: byPid[$0.parentPid], user: NSUserName()) })
-        orphans = oldestFirst(rows.filter { ProcessScanner.isOrphan($0, user: NSUserName(), launchdJobs: launchdJobs) })
     }
 
-    /// Only when never registered: a person who turned it off in System Settings keeps that choice.
-    private func launchAtLogin() {
-        guard SMAppService.mainApp.status == .notRegistered else { return }
+    private func show(_ result: Result<Scan, any Error>) {
+        scanning = false
+        switch result {
+        case .success(let scan):
+            agents = scan.agents
+            commands = scan.commands
+            orphans = scan.orphans
+            scanError = scan.problem
+        case .failure(let error):
+            scanError = "Can't read processes: \(error)"
+        }
+    }
+
+    /// On by default, once: unchecking the box afterwards must stick.
+    private func launchAtLoginOnFirstRun() {
+        let key = "launchAtLoginSetUp"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        guard SMAppService.mainApp.status != .enabled else { return }
         do {
             try SMAppService.mainApp.register()
         } catch {
-            message = "Démarrage automatique : \(error.localizedDescription)"
+            message = "Launch at login: \(error.localizedDescription)"
         }
     }
 
@@ -103,7 +91,7 @@ final class ProcessModel: ObservableObject {
             do {
                 try Self.relaunch(row.command, in: folder, name: row.name)
             } catch {
-                Task { @MainActor in self?.message = "Relance de \(row.name) : \(error.localizedDescription)" }
+                Task { @MainActor in self?.message = "Restarting \(row.name): \(error.localizedDescription)" }
             }
             DispatchQueue.main.async { self?.refreshSoon() }
         }
@@ -137,13 +125,13 @@ final class ProcessModel: ObservableObject {
     @discardableResult
     private func send(_ signal: Int32, to row: ProcessRow) -> Bool {
         let sent = kill(row.pid, signal) == 0 || errno == ESRCH
-        message = sent ? nil : "\(row.name) (\(row.pid)) : \(String(cString: strerror(errno)))"
+        message = sent ? nil : "\(row.name) (\(row.pid)): \(String(cString: strerror(errno)))"
         if sent { row.descendants.forEach { kill($0, signal) } }
         refreshSoon()
         return sent
     }
 
-    /// Coalesces the refreshes asked by several signals sent at once ("Tout arrêter").
+    /// Coalesces the refreshes asked by several signals sent at once ("Stop all").
     private func refreshSoon() {
         guard !refreshPending else { return }
         refreshPending = true
@@ -151,182 +139,6 @@ final class ProcessModel: ObservableObject {
             self?.refreshPending = false
             self?.refresh()
         }
-    }
-}
-
-struct ProcessList: View {
-    @ObservedObject var model: ProcessModel
-    @State private var armedStop: Int32?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header("Claude")
-            ForEach(model.sessions) { row in HoverRow { line(row) { confirmStop(row) } } }
-            if !model.commands.isEmpty {
-                header("Commandes")
-                ForEach(model.commands) { row in HoverRow { line(row) { confirmStop(row) } } }
-            }
-            if !model.orphans.isEmpty {
-                HStack {
-                    header("Orphelins")
-                    Spacer()
-                    Button("Tout arrêter") { model.orphans.forEach { model.stop($0) } }
-                        .buttonStyle(.borderless).font(.caption)
-                }
-                ForEach(model.orphans) { row in HoverRow { line(row) { model.stop(row) } } }
-            }
-            ForEach([model.scanError, model.message].compactMap { $0 }, id: \.self) { problem in
-                Text(problem).font(.caption).foregroundStyle(.red)
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button(action: model.refresh) { Image(systemName: "arrow.clockwise") }.help("Actualiser")
-                Button { NSApplication.shared.terminate(nil) } label: { Image(systemName: "power") }.help("Quitter")
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(12)
-        .frame(width: 300)
-        .background(RoundedWindow(radius: 14))
-        .onAppear(perform: model.refresh)
-    }
-
-    /// Confirmed by a second click in place: a modal dialog closes the MenuBarExtra panel under it.
-    private func confirmStop(_ row: ProcessRow) {
-        guard armedStop == row.pid else {
-            armedStop = row.pid
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if armedStop == row.pid { armedStop = nil } }
-            return
-        }
-        armedStop = nil
-        model.stop(row)
-    }
-
-    private func header(_ title: String) -> some View {
-        Text(title.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-    }
-
-    private func line(_ row: ProcessRow, stop: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            Circle().fill(color(row.status)).frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(row.title).lineLimit(1)
-                    if !row.isClaudeSession {
-                        ForEach(row.ports, id: \.self) { port in
-                            Link(":\(port)", destination: URL(string: "http://localhost:\(port)")!)
-                                .font(.caption.monospacedDigit())
-                                .help("Ouvrir http://localhost:\(port)")
-                        }
-                    }
-                }
-                Text(row.summary()).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            }
-            Spacer()
-            Text(row.ageSeconds.shortDuration).font(.caption).foregroundStyle(.secondary)
-            if row.status == .stopped {
-                IconButton(symbol: "play.circle.fill", help: "Reprendre", hover: .green) { model.resume(row) }
-            } else if canPause(row) {
-                IconButton(symbol: "pause.circle.fill", help: "Mettre en pause", hover: .orange) { model.pause(row) }
-            }
-            if canRestart(row) {
-                IconButton(symbol: "arrow.clockwise.circle.fill", help: "Relancer", hover: .blue) { model.restart(row) }
-            }
-            if armedStop == row.pid {
-                Button("Arrêter ?", role: .destructive, action: stop).buttonStyle(.borderless).foregroundStyle(.red).font(.caption)
-            } else {
-                IconButton(symbol: "stop.circle.fill", help: "Arrêter", hover: .red, action: stop)
-            }
-        }
-        .help("\(label(row.status)) · PID \(row.pid) · \(Int(row.cpuPercent)) % CPU · \(row.memoryKB / 1024) Mo\n\(row.command)")
-    }
-
-    /// Pausing a terminal's foreground job hands the prompt back to the shell, which reads as a dead session.
-    private func canPause(_ row: ProcessRow) -> Bool {
-        row.isDetached && !row.isClaudeSession
-    }
-
-    /// A restarted command runs under launchd, so anything not already orphaned would turn into an orphan.
-    private func canRestart(_ row: ProcessRow) -> Bool {
-        row.parentPid == 1 && !row.isClaudeSession
-    }
-
-    private func color(_ status: ProcessRow.Status) -> Color {
-        switch status {
-        case .active: .green
-        case .waiting: .orange
-        case .stopped: .red
-        }
-    }
-
-    private func label(_ status: ProcessRow.Status) -> String {
-        switch status {
-        case .active: "En ligne : travaille"
-        case .waiting: "En attente"
-        case .stopped: "Stoppé, mais pas éteint"
-        }
-    }
-}
-
-struct HoverRow<Content: View>: View {
-    @ViewBuilder let content: Content
-    @State private var hovering = false
-
-    var body: some View {
-        content
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(hovering ? 0.07 : 0)))
-            .padding(.horizontal, -6)
-            .onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovering)
-    }
-}
-
-/// The MenuBarExtra panel ignores SwiftUI shapes, so its corners are rounded on the AppKit side.
-struct RoundedWindow: NSViewRepresentable {
-    let radius: CGFloat
-
-    func makeNSView(context: Context) -> NSView { WindowHook(radius: radius) }
-    func updateNSView(_ view: NSView, context: Context) {}
-
-    private final class WindowHook: NSView {
-        let radius: CGFloat
-        init(radius: CGFloat) { self.radius = radius; super.init(frame: .zero) }
-        required init?(coder: NSCoder) { nil }
-
-        override func viewDidMoveToWindow() {
-            guard let window, let frame = window.contentView?.superview else { return }
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            frame.wantsLayer = true
-            frame.layer?.cornerRadius = radius
-            frame.layer?.cornerCurve = .continuous
-            frame.layer?.masksToBounds = true
-            window.invalidateShadow()
-        }
-    }
-}
-
-struct IconButton: View {
-    let symbol: String
-    let help: String
-    let hover: Color
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 15))
-                .foregroundStyle(hovering ? hover : .secondary)
-                .scaleEffect(hovering ? 1.15 : 1)
-        }
-        .buttonStyle(.borderless)
-        .help(help)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
 
