@@ -47,16 +47,54 @@ private func row(_ line: String) throws -> ProcessRow {
     #expect(try row("1 2 01:00 0.0 0 ?? thomas Z node").status == .stopped)
 }
 
-@Test func summarySaysWhatItIs() throws {
+@Test func summarySaysWhereAndWho() throws {
     var vite = try row("56020 1 02-20:05:35 0.0 3392 ?? thomas S npm exec vite --port 5173 --strictPort")
     vite.workingDirectory = "/Users/t/Developer/MasterJAM/web"
-    #expect(vite.summary(home: "/Users/t") == "exec vite --port 5173 --strictPort · MasterJAM/web")
+    #expect(vite.summary(home: "/Users/t") == "MasterJAM/web")
     var session = try row("65038 64954 20:26:59 18.1 473520 ttys002 thomas S+ claude")
     session.workingDirectory = "/Users/t/Developer/MasterJAM"
     #expect(session.summary(home: "/Users/t") == "MasterJAM · terminal ttys002")
-    var chrome = try row("1 1 01:00 0.0 1 ?? thomas S /x/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --headless")
-    chrome.workingDirectory = "/"
-    #expect(chrome.summary(home: "/Users/t") == "--headless")
+    var server = try row("36590 36588 01:00 0.0 1 ?? thomas S node /x/bin/pnpm dev")
+    server.workingDirectory = "/Users/t/Developer/TMBK/folio"
+    server.launchedByClaude = true
+    #expect(server.summary(home: "/Users/t") == "TMBK/folio · lancé par Claude")
+    #expect(try row("22125 21861 01:00 0.0 1 ttys002 thomas S+ ssh cyclops@hepaistos").summary(home: "/Users/t") == "terminal ttys002")
+}
+
+@Test func namesSayWhatRuns() throws {
+    #expect(try row("1 1 01:00 0.0 1 ?? t S node /Users/t/.nvm/versions/node/v22/bin/pnpm preview --port 4199").name == "pnpm preview")
+    #expect(try row("1 1 01:00 0.0 1 ?? t S node /x/node_modules/.bin/../vite/bin/vite.js preview").name == "vite")
+    #expect(try row("1 1 01:00 0.0 1 ?? t S npm run dev").name == "npm run dev")
+    #expect(try row("1 1 01:00 0.0 1 ?? t S npm exec vite --port 5173").name == "npm exec vite")
+    #expect(try row("1 1 01:00 0.0 1 ?? t S /usr/bin/python3 -u manage.py runserver").name == "manage")
+    #expect(try row("1 1 01:00 0.0 1 ?? t S env PORT=3000 NODE_ENV=dev node server.js").name == "server")
+    #expect(try row("1 1 01:00 0.0 1 ttys001 t S+ claude --continue").isClaudeSession)
+}
+
+@Test func commandsAreWhatAShellStarted() throws {
+    let command = { (line: String, parent: String) in
+        ProcessScanner.isCommand(try row(line), parent: try row(parent), user: "thomas")
+    }
+    let terminal = "21861 21860 01:00 0.0 1 ttys002 thomas Ss -zsh"
+    let claudeShell = "36588 94161 01:00 0.0 1 ?? thomas S /bin/zsh -c source /Users/thomas/.claude/shell-snapshots/s.sh && eval 'pnpm dev'"
+    #expect(try command("22125 21861 01:00 0.0 1 ttys002 thomas S+ ssh cyclops@hepaistos", terminal))
+    #expect(try command("36590 36588 01:00 0.0 1 ?? thomas S node /x/bin/pnpm dev", claudeShell))
+    #expect(try row(claudeShell).isClaudeShell)
+    #expect(try !command("2 1 01:00 0.0 1 ttys002 thomas S+ vite", "1 9 01:00 0.0 1 ttys002 thomas S+ sh -c vite"))
+    #expect(try !command("48841 45813 01:00 0.0 1 ttys001 thomas S+ claude --continue", terminal))
+    #expect(try !command("48932 48841 01:00 0.0 1 ttys001 thomas S+ npm exec chrome-devtools-mcp", "48841 45813 01:00 0.0 1 ttys001 thomas S+ claude"))
+    #expect(try !command("21862 21861 01:00 0.0 1 ttys002 thomas S+ bash", terminal))
+}
+
+@Test func treeCoversEveryDescendant() throws {
+    let pnpm = try row("10 1 01:00 0.0 1 ?? t S pnpm dev")
+    let vite = try row("11 10 01:00 0.0 1 ?? t S vite")
+    let api = try row("12 11 01:00 0.0 1 ?? t S tsx")
+    let listening = ProcessScanner.parsePorts("p11\nf13\nn127.0.0.1:5173\np12\nf28\nn*:8787\nf29\nn[::1]:8787\np99\nn*:22\n")
+    #expect(listening == [11: [5173], 12: [8787], 99: [22]])
+    let children = Dictionary(grouping: [pnpm, vite, api], by: \.parentPid)
+    #expect(Set(ProcessScanner.descendants(of: 10, children: children)) == [11, 12])
+    #expect(ProcessScanner.descendants(of: 12, children: children).isEmpty)
 }
 
 @Test func launchdAgentsAreNotOrphans() throws {
